@@ -105,7 +105,7 @@ _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     ),
     "doas": frozenset({"-u", "-C"}),
     # `-S` is not here: its value is the command itself (_WRAPPER_COMMAND_FLAGS).
-    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-a", "--argv0"}),
     "nice": frozenset({"-n", "--adjustment"}),
     "ionice": frozenset(
         {"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"}
@@ -116,14 +116,16 @@ _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "xargs": frozenset(
         {"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"}
         | {"--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter"}
-        | {"--arg-file"}
+        | {"--arg-file", "--process-slot-var"}
     ),
     "flock": frozenset({"-w", "--timeout", "-E", "--conflict-exit-code"}),
     "ssh": frozenset(
         {"-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l"}
         | {"-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"}
     ),
-    "su": frozenset({"-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w"}),
+    "su": frozenset(
+        {"-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w"} | {"--whitelist-environment"}
+    ),
     "exec": frozenset({"-a"}),
 }
 
@@ -134,6 +136,11 @@ _WRAPPER_COMMAND_FLAGS: dict[str, frozenset[str]] = {
     "env": frozenset({"-S", "--split-string"}),
     "flock": frozenset({"-c", "--command"}),
 }
+
+#: Long options that take no value but are a prefix of one that does. getopt_long
+#: takes an exact name before an abbreviation, so `sudo --login` is not read as an
+#: abbreviated `--login-class` that would swallow the command after it.
+_WRAPPER_PLAIN_LONG: dict[str, frozenset[str]] = {"sudo": frozenset({"--login"})}
 
 #: Wrappers whose command-line option is spliced in ahead of the arguments after
 #: it, rather than replacing them: `env -S 'A=1' git push` runs `A=1 git push`.
@@ -497,7 +504,10 @@ def _segments(tokens: list[str]) -> list[list[str]]:
 
 
 def _wrapper_option(
-    tok: str, value_flags: frozenset[str], command_flags: frozenset[str]
+    tok: str,
+    value_flags: frozenset[str],
+    command_flags: frozenset[str],
+    plain_long: frozenset[str] = frozenset(),
 ) -> tuple[str, str | None]:
     """Read one wrapper option the way getopt does.
 
@@ -506,14 +516,24 @@ def _wrapper_option(
     in the same token (``--command=X``, ``-cX``, ``-lcX``), or None when it is
     the next token. Every spelling of an option has to be read alike, or the
     one left out hides the command (``su --command='git push'``).
+
+    A long option may also be abbreviated to any prefix that names one option
+    (``--comm`` is ``--command``), as getopt_long allows. A prefix of several is
+    an error to the wrapper itself, so nothing runs and either reading is
+    harmless; the command reading is tried first, toward write.
     """
     if tok.startswith("--"):
         name, sep, val = tok.partition("=")
         inline = val if sep else None
+        if name in plain_long or len(name) <= 2:
+            return "plain", None
         if name in command_flags:
             return "command", inline
         if name in value_flags:
             return "value", inline
+        for kind, flags in (("command", command_flags), ("value", value_flags)):
+            if any(f.startswith("--") and f.startswith(name) for f in flags):
+                return kind, inline
         return "plain", None
     # A cluster of short options: the first that takes a value takes the rest.
     for j in range(1, len(tok)):
@@ -553,13 +573,14 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
             reparse = reparse or name in _REPARSING_WRAPPERS
             value_flags = _WRAPPER_VALUE_FLAGS.get(name, frozenset())
             command_flags = _WRAPPER_COMMAND_FLAGS.get(name, frozenset())
+            plain_long = _WRAPPER_PLAIN_LONG.get(name, frozenset())
             # Skip that wrapper's own flags (and a value for the ones that take one).
             while i < len(seg) and seg[i].startswith("-"):
                 flag = seg[i]
                 i += 1
                 if flag == "--":
                     break
-                kind, inline = _wrapper_option(flag, value_flags, command_flags)
+                kind, inline = _wrapper_option(flag, value_flags, command_flags, plain_long)
                 if kind == "command":
                     if inline is not None:
                         return _command_value(name, inline, seg[i:]), True

@@ -39,8 +39,9 @@ the server process.
   `bash` is running.
 - **Every spelling of a wrapper's command and value options is read alike.** Long options
   written with `=`, short options with the value attached, and short-option clusters are
-  parsed the way getopt parses them, and the option tables gained the remaining
-  command-bearing and value-taking options of `su` and `sudo`.
+  parsed the way getopt parses them, long options abbreviated to a unique prefix
+  included, and the option tables gained the remaining command-bearing and value-taking
+  options of `su`, `sudo`, `env` and `xargs`.
 - **`env -S` keeps the arguments after its value.** Its value is spliced in ahead of them,
   not in place of them, so a command that follows a split string is classified again, as it
   was in 0.5.1.

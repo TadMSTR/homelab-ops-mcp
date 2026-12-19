@@ -15,6 +15,8 @@ from homelab_ops_mcp import logging as hlog
 from homelab_ops_mcp import server
 from homelab_ops_mcp.verbclass import (
     _WRAPPER_COMMAND_FLAGS,
+    _WRAPPER_POSITIONAL_ARGS,
+    _WRAPPER_VALUE_FLAGS,
     GH_READ,
     GH_WRITE,
     GIT_READ,
@@ -422,7 +424,9 @@ _COMMAND_FLAG_PLACES = {
 
 def _spellings(flag: str, payload: str) -> list[str]:
     if flag.startswith("--"):
-        return [f"{flag} '{payload}'", f"{flag}='{payload}'"]
+        # getopt_long also takes an abbreviation: one character short is still
+        # a prefix of this option only, in every table this is generated from.
+        return [f"{opt}{sep}'{payload}'" for opt in (flag, flag[:-1]) for sep in (" ", "=")]
     return [f"{flag} '{payload}'", f"{flag}'{payload}'"]
 
 
@@ -490,4 +494,43 @@ def test_option_spellings(command, expected):
     ],
 )
 def test_split_string_keeps_the_arguments_after_it(command, expected):
+    assert classify_verb(command) == expected
+
+
+# Every long value option, full and abbreviated, with its value in the next
+# token or after `=`: read as a plain flag, the value would be taken for the
+# command. Generated from the table, like the command flags above.
+def _value_flag_rows():
+    for name, flags in sorted(_WRAPPER_VALUE_FLAGS.items()):
+        positional = " x" * _WRAPPER_POSITIONAL_ARGS.get(name, 0)
+        for flag in sorted(f for f in flags if f.startswith("--")):
+            for opt in (flag, flag[:-1]):
+                for sep in (" ", "="):
+                    yield f"{name} {opt}{sep}v{positional} git push", GIT_WRITE
+
+
+@pytest.mark.parametrize(("command", "expected"), list(_value_flag_rows()))
+def test_long_value_flag_every_spelling(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # an abbreviated command option, before and after the positional
+        ("su --comm 'git push' bot", GIT_WRITE),
+        ("su bot --comm 'git push'", GIT_WRITE),
+        ("flock /tmp/l --comm 'git push'", GIT_WRITE),
+        ("env --split 'git push'", GIT_WRITE),
+        # an exact plain name wins over a longer value option it prefixes
+        ("sudo --login git push", GIT_WRITE),
+        # value options that had a short spelling only, or none
+        ("env -a name git push", GIT_WRITE),
+        # controls: a plain long option, and `--` alone, take nothing
+        ("timeout --verbose 30 git push", GIT_WRITE),
+        ("sudo -- git push", GIT_WRITE),
+        ("su bot -- 'git push'", OTHER),
+    ],
+)
+def test_long_option_abbreviations(command, expected):
     assert classify_verb(command) == expected
