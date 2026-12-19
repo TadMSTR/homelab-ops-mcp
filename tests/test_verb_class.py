@@ -561,6 +561,20 @@ def test_long_option_abbreviations(command, expected):
         ("su bot -c 'ls' --session-command='git push'", GIT_WRITE),
         ("su bot -c 'git push' -c 'ls'", GIT_WRITE),
         ("su bot -c 'ls' -- -c 'git push'", GIT_WRITE),
+        # each command option is its own line for the shell: shell syntax in a
+        # decoy (a comment, an open quote) doesn't reach the real one after it
+        ("su bot -c 'ls #' -c 'git push'", GIT_WRITE),
+        ("su -c 'ls #' bot -c 'git push'", GIT_WRITE),
+        ("su bot --command='ls #' --command='git push'", GIT_WRITE),
+        ("su bot -lc 'ls #' -lc 'git push'", GIT_WRITE),
+        ("su bot -c 'ls #' -- -c 'git push'", GIT_WRITE),
+        # an open quote in the decoy that the real command's comment closes
+        ('su bot -c "ls \'" -c "git push # \'"', GIT_WRITE),
+        ('su -c "ls \'" bot -c "git push # \'"', GIT_WRITE),
+        ("su bot -c 'ls \"' -c 'git push # \"'", GIT_WRITE),
+        # a comment inside the real command still hides only what follows it
+        ("su bot -c 'ls # git push'", OTHER),
+        ("su bot -c 'ls #' -c 'ls'", OTHER),
         # `--` before the user: the next word is the user, the rest the shell's
         ("su -- bot -c 'git push'", GIT_WRITE),
         ("su -- -c 'git push'", OTHER),
@@ -613,6 +627,12 @@ def test_ssh_options_after_the_host(command, expected):
         ("flock --wa 5 /tmp/l git push", GIT_WRITE),
         ("flock --wait=5 /tmp/l git push", GIT_WRITE),
         ("flock -w 5 /tmp/l git push", GIT_WRITE),
+        # ssh -P takes a tag, before or after the host (`ssh -G -P t host` and
+        # `ssh -G host -P t` both report `tag t`)
+        ("ssh -P t host git push", GIT_WRITE),
+        ("ssh host -P t git push", GIT_WRITE),
+        ("ssh -Pt host git push", GIT_WRITE),
+        ("ssh host -P t ls", OTHER),
     ],
 )
 def test_wrapper_options_as_the_tools_read_them(command, expected):

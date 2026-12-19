@@ -124,7 +124,7 @@ _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "flock": frozenset({"-w", "--timeout", "--wait", "-E", "--conflict-exit-code"}),
     "ssh": frozenset(
         {"-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l"}
-        | {"-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"}
+        | {"-m", "-O", "-o", "-P", "-p", "-Q", "-R", "-S", "-W", "-w"}
     ),
     "su": frozenset(
         {"-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w"} | {"--whitelist-environment"}
@@ -561,7 +561,9 @@ def _su_commands(
     su's getopt reads options anywhere on its command line, before or after the
     user (`su bot -l -c "git push"`), and a later `-c` replaces an earlier one,
     so `su bot -c ls -c "git push"` runs the push. Every command option up to
-    `--` is collected, not only the first, so a decoy can't hide the real one.
+    `--` is collected, not only the first, and each is a separate command line:
+    _classify_segment classifies each on its own, so shell syntax in a decoy (a
+    `#` comment, an unbalanced quote) can't change how the real one is read.
     After `--` the arguments go to the user's shell: `su bot -- -c "git push"`
     is `sh -c "git push"`.
     """
@@ -591,22 +593,14 @@ def _su_commands(
     return commands
 
 
-def _command_lines(commands: list[str]) -> list[str]:
-    """Several candidate command lines as one segment list to parse again."""
-    out: list[str] = []
-    for command in commands:
-        if out:
-            out.append(";")
-        out.append(command)
-    return out
-
-
-def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
+def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool, bool]:
     """Drop leading env assignments, reserved words and wrappers (sudo, env, time, ...).
 
-    Returns the command that is left and whether it is a command *line* to parse
-    again: true after `eval`/`ssh`, which re-join their arguments for a shell, and
-    when a wrapper option carried the command as its value (`su -c "git push"`).
+    Returns the command that is left, whether it is a command *line* to parse
+    again (true after `eval`/`ssh`, which re-join their arguments for a shell, and
+    when a wrapper option carried the command as its value: `env -S "git push"`),
+    and whether each of its items is a whole command line of its own (su's
+    candidates, from _su_commands).
     """
     i = 0
     reparse = False
@@ -628,7 +622,7 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
             if name == "su":
                 commands = _su_commands(seg[i:], value_flags, command_flags)
                 if commands:
-                    return _command_lines(commands), True
+                    return commands, False, True
             # Skip that wrapper's own flags (and a value for the ones that take one).
             while i < len(seg) and seg[i].startswith("-"):
                 flag = seg[i]
@@ -638,9 +632,9 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
                 kind, inline = _wrapper_option(flag, value_flags, command_flags, plain_long)
                 if kind == "command":
                     if inline is not None:
-                        return _command_value(name, inline, seg[i:]), True
+                        return _command_value(name, inline, seg[i:]), True, False
                     if i < len(seg):
-                        return _command_value(name, seg[i], seg[i + 1 :]), True
+                        return _command_value(name, seg[i], seg[i + 1 :]), True, False
                 if kind == "value" and inline is None and i < len(seg):
                     i += 1
             # ...then its positional arguments, so the command itself is reached.
@@ -663,12 +657,12 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
             if i < len(seg) and seg[i].startswith("-"):
                 kind, inline = _wrapper_option(seg[i], frozenset(), command_flags)
                 if kind == "command" and inline is not None:
-                    return [inline], True
+                    return [inline], True, False
                 if kind == "command" and i + 1 < len(seg):
-                    return [seg[i + 1]], True
+                    return [seg[i + 1]], True, False
             continue
         break
-    return seg[i:], reparse
+    return seg[i:], reparse, False
 
 
 #: git's own global flags that consume the following token as a value.
@@ -771,9 +765,18 @@ def _classify_gh(args: list[str]) -> str:
 
 def _classify_segment(seg: list[str], depth: int) -> str:
     """Classify one already-separated command, recursing into nested payloads."""
-    seg, reparse = _strip_prefixes(seg)
+    seg, reparse, lines = _strip_prefixes(seg)
     if not seg:
         return OTHER
+
+    # su's command options: each is a separate line for the user's shell, so each
+    # is parsed on its own and the most significant class wins. Joined into one
+    # line, a decoy's `#` or open quote would swallow the real command after it.
+    if lines:
+        if depth >= _MAX_DEPTH:
+            return OTHER
+        found = [classify_verb(line, _depth=depth + 1) for line in seg]
+        return min(found, key=_PRECEDENCE.__getitem__)
 
     # `eval "git push"`, `ssh host 'cd /r && git push'`: the shell that runs this
     # joins the words with spaces and parses them again, so do the same. The words
