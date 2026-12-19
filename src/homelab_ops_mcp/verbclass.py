@@ -593,17 +593,21 @@ def _su_commands(
     return commands
 
 
-def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool, bool]:
+def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool, bool, str | None]:
     """Drop leading env assignments, reserved words and wrappers (sudo, env, time, ...).
 
     Returns the command that is left, whether it is a command *line* to parse
     again (true after `eval`/`ssh`, which re-join their arguments for a shell, and
     when a wrapper option carried the command as its value: `env -S "git push"`),
-    and whether each of its items is a whole command line of its own (su's
-    candidates, from _su_commands).
+    whether each of its items is a whole command line of its own (su's
+    candidates, from _su_commands), and the line the first `eval`/`ssh` hands its
+    shell when another wrapper follows it. That shell parses the line before the
+    inner wrapper runs, so quoting meant for it is removed and a `;` carried as a
+    word starts a second command: `ssh host su bot -c "'git push'"`.
     """
     i = 0
     reparse = False
+    outer_line: str | None = None
     while i < len(seg):
         tok = seg[i]
         if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
@@ -622,7 +626,7 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool, bool]:
             if name == "su":
                 commands = _su_commands(seg[i:], value_flags, command_flags)
                 if commands:
-                    return commands, False, True
+                    return commands, False, True, outer_line
             # Skip that wrapper's own flags (and a value for the ones that take one).
             while i < len(seg) and seg[i].startswith("-"):
                 flag = seg[i]
@@ -632,9 +636,14 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool, bool]:
                 kind, inline = _wrapper_option(flag, value_flags, command_flags, plain_long)
                 if kind == "command":
                     if inline is not None:
-                        return _command_value(name, inline, seg[i:]), True, False
+                        return _command_value(name, inline, seg[i:]), True, False, outer_line
                     if i < len(seg):
-                        return _command_value(name, seg[i], seg[i + 1 :]), True, False
+                        return (
+                            _command_value(name, seg[i], seg[i + 1 :]),
+                            True,
+                            False,
+                            outer_line,
+                        )
                 if kind == "value" and inline is None and i < len(seg):
                     i += 1
             # ...then its positional arguments, so the command itself is reached.
@@ -652,17 +661,20 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool, bool]:
                     kind, inline = _wrapper_option(flag, value_flags, command_flags)
                     if kind == "value" and inline is None:
                         i += 1
+            if name in _REPARSING_WRAPPERS and outer_line is None:
+                outer_line = " ".join(seg[i:])
+            if name == "ssh":
                 continue
             # `flock lock -c "..."` puts the flag after the lock: only the next token.
             if i < len(seg) and seg[i].startswith("-"):
                 kind, inline = _wrapper_option(seg[i], frozenset(), command_flags)
                 if kind == "command" and inline is not None:
-                    return [inline], True, False
+                    return [inline], True, False, outer_line
                 if kind == "command" and i + 1 < len(seg):
-                    return [seg[i + 1]], True, False
+                    return [seg[i + 1]], True, False, outer_line
             continue
         break
-    return seg[i:], reparse, False
+    return seg[i:], reparse, False, outer_line
 
 
 #: git's own global flags that consume the following token as a value.
@@ -765,7 +777,17 @@ def _classify_gh(args: list[str]) -> str:
 
 def _classify_segment(seg: list[str], depth: int) -> str:
     """Classify one already-separated command, recursing into nested payloads."""
-    seg, reparse, lines = _strip_prefixes(seg)
+    seg, reparse, lines, outer_line = _strip_prefixes(seg)
+    found = _classify_stripped(seg, reparse, lines, depth)
+    # The line `eval`/`ssh` hands its shell is classified as that shell reads it,
+    # and the more significant class wins, as for the generic re-parse below.
+    if outer_line is not None and depth < _MAX_DEPTH:
+        found = min(found, classify_verb(outer_line, _depth=depth + 1), key=_PRECEDENCE.__getitem__)
+    return found
+
+
+def _classify_stripped(seg: list[str], reparse: bool, lines: bool, depth: int) -> str:
+    """Classify what _strip_prefixes left of a segment."""
     if not seg:
         return OTHER
 

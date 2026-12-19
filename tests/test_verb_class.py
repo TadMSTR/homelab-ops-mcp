@@ -637,3 +637,27 @@ def test_ssh_options_after_the_host(command, expected):
 )
 def test_wrapper_options_as_the_tools_read_them(command, expected):
     assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # `ssh` and `eval` hand their words to a shell, which parses them before an
+        # inner wrapper runs: quoting meant for that shell is removed, and a `;`
+        # carried as a word starts a second command
+        ("ssh host su - bot -c \"'cd /r && git push'\"", GIT_WRITE),
+        ("ssh host su bot -c \"'git push'\"", GIT_WRITE),
+        ("eval su bot -c ls '; git push'", GIT_WRITE),
+        ("ssh host flock /l -c \"'git push'\"", GIT_WRITE),
+        ("eval flock /l -c ls '; git push'", GIT_WRITE),
+        ("eval env -S \"'git push'\"", GIT_WRITE),
+        ("ssh host -p 22 su bot -c \"'git push'\"", GIT_WRITE),
+        ("eval su bot -c \"'git status'\"", GIT_READ),
+        # controls: the outer shell's parse leaves one word, or no write
+        ("ssh host sudo -u bot \"'git push'\"", OTHER),
+        ("ssh host su bot -c ls", OTHER),
+        ("eval su bot -c ls '; echo hi'", OTHER),
+    ],
+)
+def test_inner_wrapper_behind_ssh_or_eval(command, expected):
+    assert classify_verb(command) == expected

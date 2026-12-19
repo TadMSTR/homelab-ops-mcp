@@ -56,6 +56,11 @@ the review of those fixes, and disables core dumps inside the server process.
   the arguments go to the user's shell, and are read as that shell reads them. OpenSSH
   likewise reads its options again after the host, so `ssh host -p 22 …` reaches the remote
   command, and ssh's `-P` takes its value in either place.
+- **A wrapper behind `ssh` or `eval` is read after that shell's parse.** `ssh` and `eval` hand
+  their words to a shell, which removes quoting meant for it and splits on `;` before an inner
+  `su -c`, `flock -c` or `env -S` runs. The line they hand over is now classified as that
+  shell reads it too, and the more significant class wins, so a command quoted for the remote
+  shell is no longer read with its quotes intact.
 - **`xargs --max-lines` and `flock --wait` are read as the tools read them.** `--max-lines`
   takes an optional argument, which binds only as `--max-lines=N`, so it no longer swallows
   the command after it. `--wait` is flock's alias of `--timeout` and takes a value.
