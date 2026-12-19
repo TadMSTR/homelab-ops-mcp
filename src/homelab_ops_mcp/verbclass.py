@@ -601,9 +601,9 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool, bool, str | None]:
     when a wrapper option carried the command as its value: `env -S "git push"`),
     whether each of its items is a whole command line of its own (su's
     candidates, from _su_commands), and the line the first `eval`/`ssh` hands its
-    shell when another wrapper follows it. That shell parses the line before the
-    inner wrapper runs, so quoting meant for it is removed and a `;` carried as a
-    word starts a second command: `ssh host su bot -c "'git push'"`.
+    shell (None without one). That shell parses the line before any wrapper after
+    it runs, so quoting meant for it is removed and a `;` carried as a word starts
+    a second command: `ssh host su bot -c "'git push'"`.
     """
     i = 0
     reparse = False
