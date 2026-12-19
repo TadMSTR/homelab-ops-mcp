@@ -627,6 +627,18 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
                 if command is not None:
                     return command
                 continue
+            # OpenSSH reads its options again after the host, up to the first
+            # non-option: `ssh host -p 22 git push` runs `git push` remotely.
+            if name == "ssh":
+                while i < len(seg) and seg[i].startswith("-"):
+                    flag = seg[i]
+                    i += 1
+                    if flag == "--":
+                        break
+                    kind, inline = _wrapper_option(flag, value_flags, command_flags)
+                    if kind == "value" and inline is None:
+                        i += 1
+                continue
             # `flock lock -c "..."` puts the flag after the lock: only the next token.
             if i < len(seg) and seg[i].startswith("-"):
                 kind, inline = _wrapper_option(seg[i], frozenset(), command_flags)

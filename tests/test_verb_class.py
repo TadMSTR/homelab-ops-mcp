@@ -567,6 +567,28 @@ def test_su_options_after_the_user(command, expected):
     assert classify_verb(command) == expected
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # OpenSSH reads its options again after the host (`ssh -G host -p 2222`
+        # reports port 2222), so they can sit between the host and the command
+        ("ssh host -p 22 git push", GIT_WRITE),
+        ("ssh host -p22 git push", GIT_WRITE),
+        ("ssh host -o BatchMode=yes git push", GIT_WRITE),
+        ("ssh host -t 'git push'", GIT_WRITE),
+        ("ssh host -tt -p 22 'cd /r && git push'", GIT_WRITE),
+        ("ssh host -- git push", GIT_WRITE),
+        ("ssh -p 22 host -o BatchMode=yes git push", GIT_WRITE),
+        ("ssh host -t git status", GIT_READ),
+        # controls
+        ("ssh host -p 22 ls", OTHER),
+        ("ssh host -t", OTHER),
+    ],
+)
+def test_ssh_options_after_the_host(command, expected):
+    assert classify_verb(command) == expected
+
+
 # Expected values from the tools themselves, not from the option tables, so a
 # wrong table entry fails here (_value_flag_rows derives its rows from them).
 @pytest.mark.parametrize(

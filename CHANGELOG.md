@@ -51,7 +51,8 @@ the review of those fixes, and disables core dumps inside the server process.
 - **`su`'s options are read wherever they sit.** su parses options anywhere on its command
   line, so options between the user and `-c` (`su bot -l -c …`, `su bot -s /bin/sh -c …`) are
   now read with su's own option tables. After `--` the arguments go to the user's shell, and
-  are read as that shell reads them.
+  are read as that shell reads them. OpenSSH likewise reads its options again after the host,
+  so `ssh host -p 22 …` reaches the remote command.
 - **`xargs --max-lines` and `flock --wait` are read as the tools read them.** `--max-lines`
   takes an optional argument, which binds only as `--max-lines=N`, so it no longer swallows
   the command after it. `--wait` is flock's alias of `--timeout` and takes a value.
