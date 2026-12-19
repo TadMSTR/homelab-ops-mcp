@@ -1500,7 +1500,8 @@ def _disable_core_dumps() -> None:
 
     A core dump of this process can hold whatever was in memory: a command line
     with a token on it, a file just read. With the hard limit at 0 too, neither
-    this process nor a ``run_command`` child can raise it again. Hardening, not a
+    this process nor an unprivileged ``run_command`` child can raise it again (a
+    child that gains root through sudo can). Hardening, not a
     precondition: if it can't be set, warn once and keep going, because a server
     that refuses to start over it would be worse.
     """

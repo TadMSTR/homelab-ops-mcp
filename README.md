@@ -144,9 +144,9 @@ pm2 save
 ```
 
 The server disables core dumps itself from 0.5.2: the first thing `main()` does is set
-`RLIMIT_CORE` to 0, soft and hard, so neither the server nor a `run_command` child can
-write one or raise the limit again. If the limit can't be set, it logs one warning and
-starts anyway.
+`RLIMIT_CORE` to 0, soft and hard, so neither the server nor an unprivileged `run_command`
+child can write one or raise the limit again (a child that gains root through `sudo` can).
+If the limit can't be set, it logs one warning and starts anyway.
 
 The repo's `ecosystem.config.js` is a worked example. It starts the server through
 `run-hardened.sh`, which sets `ulimit -c 0` and then execs the venv's Python. Since 0.5.2
@@ -233,7 +233,7 @@ treatment, and the timeout bounds the command's exit, not only its output: a com
 redirects its own stdio (`exec >>"$LOG" 2>&1`) is still killed at the deadline.
 
 What the deadline measures is `bash` itself. Once `bash` exits, the call returns its exit
-code within about half a second, and a job it put in the background (`./server.sh &`,
+code within about a second, and a job it put in the background (`./server.sh &`,
 `daemon & echo started`) is left running, not killed, even though it still holds the
 output pipes. Those pipes are closed when the call returns, so a background job that keeps
 writing to its inherited stdout or stderr gets `SIGPIPE`: redirect its output

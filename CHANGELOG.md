@@ -50,8 +50,9 @@ the server process.
 ### Security
 
 - **Core dumps are disabled in-process.** `main()` sets `RLIMIT_CORE` to 0, soft and hard,
-  before it parses arguments, so neither the server nor a `run_command` child can write a core
-  or raise the limit. If the limit can't be set it logs `server.core_limit_failed` and starts.
+  before it parses arguments, so neither the server nor an unprivileged `run_command` child
+  can write a core or raise the limit. If the limit can't be set it logs
+  `server.core_limit_failed` and starts.
   `run-hardened.sh` did this with `ulimit -c 0`; it is now redundant and kept for one release.
 - `filelock` 4.2.4 → 4.7.0 in the lock (dev dependency only, via `cachecontrol`), for four
   advisories that had the scheduled dependency audit failing.
