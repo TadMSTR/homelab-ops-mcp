@@ -37,6 +37,20 @@ the server process.
   one that redirects its own stdio already was; its pipes are closed, so a job that keeps
   writing to them gets `SIGPIPE`. The deadline and the output cap still kill the group while
   `bash` is running.
+- **Every spelling of a wrapper's command and value options is read alike.** Long options
+  written with `=`, short options with the value attached, and short-option clusters are
+  parsed the way getopt parses them, and the option tables gained the remaining
+  command-bearing and value-taking options of `su` and `sudo`.
+- **`env -S` keeps the arguments after its value.** Its value is spliced in ahead of them,
+  not in place of them, so a command that follows a split string is classified again, as it
+  was in 0.5.1.
+- **A cap breach after `bash` has exited kills the job's group.** The group is the one saved
+  at spawn; it used to be looked up from `bash`'s pid, which no longer resolves once `bash`
+  is reaped.
+- **Leaving a background job running is logged**, as `run_command.background_left` with its
+  process group and `verb_class`.
+- README: starting the console script directly is equivalent to `run-hardened.sh` only from
+  `main()` on; the wrapper also covers interpreter start-up and imports.
 
 ### Tests
 
