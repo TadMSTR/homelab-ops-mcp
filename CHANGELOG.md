@@ -2,8 +2,8 @@
 
 ## [0.5.2] — 2026-12-19
 
-Fixes six findings from a code review of 0.5.1 (`0cb121a8`), and disables core dumps inside
-the server process.
+Fixes six findings from a code review of 0.5.1 (`0cb121a8`) and the further findings from
+the review of those fixes, and disables core dumps inside the server process.
 
 **`verb_class` counts will move.** Commands that are ordinary git writes used to classify as
 `other` (or `git_read`); they now classify as `git_write`. A rise in `git_write` on the
@@ -48,8 +48,16 @@ the server process.
 - **A cap breach after `bash` has exited kills the job's group.** The group is the one saved
   at spawn; it used to be looked up from `bash`'s pid, which no longer resolves once `bash`
   is reaped.
-- **Leaving a background job running is logged**, as `run_command.background_left` with its
-  process group and `verb_class`.
+- **`su`'s options are read wherever they sit.** su parses options anywhere on its command
+  line, so options between the user and `-c` (`su bot -l -c …`, `su bot -s /bin/sh -c …`) are
+  now read with su's own option tables. After `--` the arguments go to the user's shell, and
+  are read as that shell reads them.
+- **`xargs --max-lines` and `flock --wait` are read as the tools read them.** `--max-lines`
+  takes an optional argument, which binds only as `--max-lines=N`, so it no longer swallows
+  the command after it. `--wait` is flock's alias of `--timeout` and takes a value.
+- **A background job left holding the output pipes is logged** when the drain ends, as
+  `run_command.background_left` with its process group and `verb_class`. A job that
+  redirected its own stdio is left running as before, with no record.
 - README: starting the console script directly is equivalent to `run-hardened.sh` only from
   `main()` on; the wrapper also covers interpreter start-up and imports.
 
@@ -68,7 +76,8 @@ the server process.
   before it parses arguments, so neither the server nor an unprivileged `run_command` child
   can write a core or raise the limit. If the limit can't be set it logs
   `server.core_limit_failed` and starts.
-  `run-hardened.sh` did this with `ulimit -c 0`; it is now redundant and kept for one release.
+  `run-hardened.sh` did this with `ulimit -c 0`; it is redundant from `main()` on, still
+  covers interpreter start-up and imports, and is kept for one release.
 - `filelock` 4.2.4 → 4.7.0 in the lock (dev dependency only, via `cachecontrol`), for four
   advisories that had the scheduled dependency audit failing.
 
