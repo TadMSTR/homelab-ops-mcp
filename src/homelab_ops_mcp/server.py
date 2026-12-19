@@ -480,9 +480,11 @@ def _run_capped(command: str, cwd: str, env: dict, timeout: int, limit: int) -> 
     and then whole in the caller's context. Read incrementally instead and stop
     the process as soon as either stream passes the cap.
 
-    Returns ``(stdout, stderr, exit_code, truncated, timed_out)``. On a cap
-    breach, or a timeout while bash itself is still running, the process group
-    is killed and reaped before returning, so nothing is left behind.
+    Returns ``(stdout, stderr, exit_code, truncated, timed_out, left_pgid)``. On
+    a cap breach, or a timeout while bash itself is still running, the process
+    group is killed and reaped before returning, so nothing is left behind. A
+    breach during the drain below kills the group too; the exit code is then
+    bash's own, since bash had already exited.
 
     The child gets its own session, so the kill reaches the whole pipeline
     rather than just the ``bash`` that spawned it. Without that, killing bash
@@ -495,6 +497,7 @@ def _run_capped(command: str, cwd: str, env: dict, timeout: int, limit: int) -> 
     code is returned and the job is left running, as one that redirects its own
     stdio already was. Its inherited stdout and stderr are closed on this side,
     so a job that keeps writing to them gets SIGPIPE: redirect its output.
+    ``left_pgid`` is the process group such a job was left running in, else None.
     """
     proc = subprocess.Popen(
         ["bash", "-c", command],
@@ -504,11 +507,16 @@ def _run_capped(command: str, cwd: str, env: dict, timeout: int, limit: int) -> 
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+    # A new session makes bash its group leader, so the group is bash's pid. Keep
+    # it: once bash is reaped, os.getpgid(proc.pid) fails, and the group would
+    # then be unreachable while a job in it is still running.
+    pgid = proc.pid
     buffers = {proc.stdout: bytearray(), proc.stderr: bytearray()}
     truncated = False
     timed_out = False
     deadline = time.monotonic() + timeout
     drain_until = None
+    left_pgid = None
 
     sel = selectors.DefaultSelector()
     try:
@@ -524,6 +532,8 @@ def _run_capped(command: str, cwd: str, env: dict, timeout: int, limit: int) -> 
                 # bash has finished, so the deadline no longer applies to it
                 remaining = drain_until - now
                 if remaining <= 0:
+                    # A job bash started still holds a pipe; it is left running.
+                    left_pgid = pgid
                     break
             else:
                 remaining = deadline - now
@@ -553,7 +563,7 @@ def _run_capped(command: str, cwd: str, env: dict, timeout: int, limit: int) -> 
         except subprocess.TimeoutExpired:
             timed_out = True
     if truncated or timed_out:
-        _kill_group(proc)
+        _kill_group(proc, pgid)
     # Bounded even after SIGKILL: a process stuck in uninterruptible sleep (an
     # NFS stall) cannot be reaped until the kernel lets go of it, and the tool
     # call must return regardless. Its exit code is then unknown.
@@ -571,13 +581,18 @@ def _run_capped(command: str, cwd: str, env: dict, timeout: int, limit: int) -> 
         exit_code,
         truncated,
         timed_out,
+        left_pgid,
     )
 
 
-def _kill_group(proc: subprocess.Popen) -> None:
-    """Kill the child's whole process group, tolerating an already-dead child."""
+def _kill_group(proc: subprocess.Popen, pgid: int) -> None:
+    """Kill the child's whole process group, tolerating an already-dead child.
+
+    ``pgid`` is the group saved at spawn, not looked up now: after bash is
+    reaped its pid no longer resolves, though a job in its group may still run.
+    """
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        os.killpg(pgid, signal.SIGKILL)
     with contextlib.suppress(ProcessLookupError, OSError):
         proc.kill()
 
@@ -696,9 +711,18 @@ def run_command(
     verb_class = classify_verb(command)
     limit = _output_limit()
     try:
-        stdout, stderr, exit_code, truncated, timed_out = _run_capped(
+        stdout, stderr, exit_code, truncated, timed_out, left_pgid = _run_capped(
             command, working_dir, child_env, timeout, limit
         )
+        if left_pgid is not None:
+            # bash has exited but a job it started still holds a pipe: say which
+            # call left it, by group and class, never by command text.
+            log.info(
+                "run_command.background_left",
+                cwd=working_dir,
+                pgid=left_pgid,
+                verb_class=verb_class,
+            )
         if timed_out:
             log.warning(
                 "run_command.timeout",
@@ -1513,7 +1537,9 @@ def _disable_core_dumps() -> None:
 
 def main() -> None:
     """Console entry point — parse CLI args and start the streamable-http server."""
-    # First, before anything parses input, binds or reads a secret.
+    # First, before anything parses input, binds or reads a secret. Interpreter
+    # start-up and the imports above have run already: only a wrapper that sets
+    # the limit before exec (run-hardened.sh) covers those.
     _disable_core_dumps()
 
     import argparse

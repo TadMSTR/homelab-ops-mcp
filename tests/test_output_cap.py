@@ -202,6 +202,37 @@ def test_background_job_is_left_running(small_cap, leftover):
     assert psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
 
 
+def test_background_job_left_running_is_logged(recorder, small_cap, leftover):
+    """Leaving a job is recorded per call: by group and class, never command text."""
+    r = run_command("sleep 30 & echo $!", timeout=10)
+    pid = _first_pid(r["stdout"])
+    leftover.append(pid)
+    [event] = recorder.of("run_command.background_left")
+    assert event["pgid"] == os.getpgid(pid)
+    assert event["verb_class"] == "other"
+    assert "command" not in event
+    assert "sleep" not in repr(event)
+
+
+def test_nothing_left_nothing_logged(recorder, small_cap):
+    run_command("echo hi")
+    assert recorder.of("run_command.background_left") == []
+
+
+def test_cap_breach_after_bash_exits_kills_the_group(small_cap, leftover):
+    """bash has been reaped when the job breaches the cap during the drain. The group
+    used to be looked up from bash's pid, which no longer resolves, so the job lived.
+    It ignores SIGPIPE, so closing the pipes does not end it either."""
+    r = run_command(
+        "(trap '' PIPE; sleep 0.3; while :; do echo xxxxxxxxxxxxxxxx 2>/dev/null; done) & echo $!",
+        timeout=10,
+    )
+    pid = _first_pid(r["stdout"])
+    leftover.append(pid)
+    assert r["truncated"] is True
+    assert _gone_soon(pid), f"background job {pid} survived a cap breach after bash exited"
+
+
 def test_background_job_keeps_bash_exit_code(small_cap, leftover):
     r = run_command("sleep 30 & echo $!; exit 3", timeout=10)
     leftover.append(_first_pid(r["stdout"]))
