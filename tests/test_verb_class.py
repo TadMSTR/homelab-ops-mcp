@@ -322,3 +322,88 @@ def test_classification_is_bounded_in_time():
 def test_recursion_is_depth_bounded():
     nested = 'bash -c "' * 12 + "git push" + '"' * 12
     assert classify_verb(nested) in VERB_CLASSES  # terminates, whatever it decides
+
+
+# ---------------------------------------------------------------------------
+# Code review 2026-12 — ordinary git writes that still read as `other`
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # git's own `-c` sets a config value, and `commit -c` reuses a message. Neither
+        # carries a command, but the generic `-c` scan ran first and read the config
+        # key as the command name.
+        ("git -c user.name=bot commit -m wip", GIT_WRITE),
+        ("git -c a.b=c -c d.e=f push", GIT_WRITE),
+        ("git commit -c ORIG_HEAD", GIT_WRITE),
+        ("git -c core.sshCommand=x push", GIT_WRITE),
+        ("git -c core.pager=cat log", GIT_READ),
+    ],
+)
+def test_git_own_c_flag_is_not_a_nested_command(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # reserved words that open a command list
+        ("for r in a; do git push; done", GIT_WRITE),
+        ("if true; then git push origin main; fi", GIT_WRITE),
+        ("if x; then :; else git push; fi", GIT_WRITE),
+        ("if x; then :; elif git push; then :; fi", GIT_WRITE),
+        ("while true; do git push; done", GIT_WRITE),
+        ("until git push; do sleep 1; done", GIT_WRITE),
+        ("case x in a) git push;; esac", GIT_WRITE),
+        # operators shlex merges into one punctuation token
+        ("git status |& git push", GIT_WRITE),
+        ("cat <(git push)", GIT_WRITE),
+        ("tee >(git push)", GIT_WRITE),
+        ("true&&(git push)", GIT_WRITE),
+        # controls: unchanged
+        ("(git push)", GIT_WRITE),
+        ("{ git push; }", GIT_WRITE),
+        ("git status && git push", GIT_WRITE),
+        ("git status 2>&1 | cat", GIT_READ),
+        ("if true; then git status; fi", GIT_READ),
+    ],
+)
+def test_compound_syntax_does_not_hide_a_write(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # a quoted payload is re-parsed by the shell eval/ssh hand it to
+        ('eval "git push"', GIT_WRITE),
+        ("ssh host 'cd /srv/r && git push'", GIT_WRITE),
+        ("ssh host 'git status'", GIT_READ),
+        ("eval git log", GIT_READ),
+        # wrapper options that take a value, per wrapper
+        ("xargs -I {} git push origin {}", GIT_WRITE),
+        ("timeout -s KILL 30 git push", GIT_WRITE),
+        ("timeout -k 5 30 git push", GIT_WRITE),
+        ("env -C /tmp git push", GIT_WRITE),
+        ("env -u HOME git push", GIT_WRITE),
+        ("ssh -p 22 -o BatchMode=yes host git push", GIT_WRITE),
+        ("sudo -i git push", GIT_WRITE),
+        ("sudo -u bot -- git push", GIT_WRITE),
+        # options whose value is the command line itself
+        ("su -c 'git push' bot", GIT_WRITE),
+        ("su bot -c 'git push'", GIT_WRITE),
+        ("env -S 'git push'", GIT_WRITE),
+        ("flock /tmp/l -c 'git push'", GIT_WRITE),
+        # controls
+        ("ssh host git push", GIT_WRITE),
+        ("ssh host bash -c 'git push'", GIT_WRITE),
+        ("timeout 30 ls", OTHER),
+        # a quoted argument to an ordinary command is still not a command
+        ("grep -c 'git push' log.txt", OTHER),
+        ("echo 'git push'", OTHER),
+    ],
+)
+def test_wrapper_payloads_and_option_values(command, expected):
+    assert classify_verb(command) == expected

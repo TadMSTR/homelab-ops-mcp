@@ -30,6 +30,7 @@ import functools
 import logging
 import os
 import re
+import resource
 import secrets
 import selectors
 import signal
@@ -449,6 +450,10 @@ _OUTPUT_LIMIT_ENV_VAR = "SYSTEM_OPS_OUTPUT_LIMIT_BYTES"
 _DEFAULT_OUTPUT_LIMIT = 1024 * 1024  # 1 MiB per stream
 _READ_CHUNK = 65536
 _REAP_TIMEOUT = 5
+#: How long the pipes are still read after bash itself has exited. A job it
+#: backgrounded holds them open, so EOF may never come; this collects what bash
+#: printed last without waiting on the job.
+_EXIT_DRAIN_GRACE = 0.5
 
 
 def _output_limit() -> int:
@@ -476,13 +481,20 @@ def _run_capped(command: str, cwd: str, env: dict, timeout: int, limit: int) -> 
     the process as soon as either stream passes the cap.
 
     Returns ``(stdout, stderr, exit_code, truncated, timed_out)``. On a cap
-    breach or a timeout the process group is killed and reaped before returning,
-    so nothing is left behind.
+    breach, or a timeout while bash itself is still running, the process group
+    is killed and reaped before returning, so nothing is left behind.
 
     The child gets its own session, so the kill reaches the whole pipeline
     rather than just the ``bash`` that spawned it. Without that, killing bash
     leaves its children running — which was already true of the timeout path
     when it used ``subprocess.run``.
+
+    Once bash has exited, the command has finished from the caller's view, even
+    if a job it backgrounded (``daemon & echo started``) still holds the pipes
+    open. The pipes are read for ``_EXIT_DRAIN_GRACE`` more, then bash's own exit
+    code is returned and the job is left running, as one that redirects its own
+    stdio already was. Its inherited stdout and stderr are closed on this side,
+    so a job that keeps writing to them gets SIGPIPE: redirect its output.
     """
     proc = subprocess.Popen(
         ["bash", "-c", command],
@@ -496,16 +508,28 @@ def _run_capped(command: str, cwd: str, env: dict, timeout: int, limit: int) -> 
     truncated = False
     timed_out = False
     deadline = time.monotonic() + timeout
+    drain_until = None
 
     sel = selectors.DefaultSelector()
     try:
         for stream in buffers:
             sel.register(stream, selectors.EVENT_READ)
         while sel.get_map() and not truncated:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                break
+            now = time.monotonic()
+            # Wait on bash's exit, not on pipe EOF: a backgrounded job inherits
+            # the pipes, and EOF waits for it instead of for the command.
+            if drain_until is None and proc.poll() is not None:
+                drain_until = now + _EXIT_DRAIN_GRACE
+            if drain_until is not None:
+                # bash has finished, so the deadline no longer applies to it
+                remaining = drain_until - now
+                if remaining <= 0:
+                    break
+            else:
+                remaining = deadline - now
+                if remaining <= 0:
+                    timed_out = True
+                    break
             for key, _ in sel.select(timeout=min(remaining, 0.2)):
                 stream = key.fileobj
                 chunk = os.read(stream.fileno(), _READ_CHUNK)
@@ -1471,8 +1495,26 @@ def _http_middleware() -> list[Middleware]:
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+def _disable_core_dumps() -> None:
+    """Set RLIMIT_CORE to 0, soft and hard, as ``ulimit -c 0`` does.
+
+    A core dump of this process can hold whatever was in memory: a command line
+    with a token on it, a file just read. With the hard limit at 0 too, neither
+    this process nor a ``run_command`` child can raise it again. Hardening, not a
+    precondition: if it can't be set, warn once and keep going, because a server
+    that refuses to start over it would be worse.
+    """
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError) as e:
+        log.warning("server.core_limit_failed", error=str(e))
+
+
 def main() -> None:
     """Console entry point — parse CLI args and start the streamable-http server."""
+    # First, before anything parses input, binds or reads a secret.
+    _disable_core_dumps()
+
     import argparse
 
     parser = argparse.ArgumentParser(description="homelab-ops MCP server")

@@ -1,5 +1,6 @@
 """Tests for the per-stream output cap on run_command."""
 
+import contextlib
 import os
 import time
 
@@ -99,19 +100,45 @@ def test_no_truncation_event_when_under_the_cap(recorder, small_cap):
 
 
 # --- the process is reaped ----------------------------------------------------
-def _descendant_pids():
-    me = psutil.Process(os.getpid())
-    return {c.pid for c in me.children(recursive=True)}
+def _gone_soon(pid: int, within: float = 2.0) -> bool:
+    """True once ``pid`` no longer exists or is a zombie, polling up to ``within`` s.
+
+    Looked up by pid, not as a descendant of this process: once bash is killed its
+    children are reparented away from pytest, so a descendant scan cannot see a
+    survivor and passes whether or not the group kill happened.
+    """
+    end = time.monotonic() + within
+    while time.monotonic() < end:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
+            return True
+        time.sleep(0.05)
+    return False
 
 
-def test_breaching_process_is_reaped(small_cap):
+@pytest.fixture()
+def leftover():
+    """Pids a test started in the background; any still running are killed after it."""
+    pids: list[int] = []
+    yield pids
+    for pid in pids:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            psutil.Process(pid).kill()
+
+
+def _first_pid(text: str) -> int:
+    return int(text.split()[0])
+
+
+def test_breaching_process_is_reaped(small_cap, leftover):
     """No orphan is left behind — the whole group goes, not just bash."""
-    before = _descendant_pids()
-    r = run_command("yes | head -c 5000000")
+    r = run_command("sleep 30 & echo $! >&2; yes")
     assert r["truncated"] is True
-    time.sleep(0.3)
-    leaked = _descendant_pids() - before
-    assert leaked == set(), f"orphaned pids: {leaked}"
+    pid = _first_pid(r["stderr"])
+    leftover.append(pid)
+    assert _gone_soon(pid), f"background job {pid} survived the cap breach"
 
 
 def test_unbounded_writer_is_killed_not_waited_on(small_cap):
@@ -136,19 +163,61 @@ def test_timeout_still_reported(small_cap):
     assert "timed out" in r["stderr"]
 
 
-def test_timeout_reaps_grandchildren(small_cap):
+def test_timeout_reaps_grandchildren(small_cap, leftover):
     """bash's own children used to survive the timeout kill."""
-    before = _descendant_pids()
-    run_command("sleep 30 & sleep 30", timeout=1)
-    time.sleep(0.3)
-    leaked = _descendant_pids() - before
-    assert leaked == set(), f"orphaned pids: {leaked}"
+    r = run_command("sleep 30 & echo $!; sleep 30", timeout=1)
+    assert r["exit_code"] == -1
+    pid = _first_pid(r["stdout"])
+    leftover.append(pid)
+    assert _gone_soon(pid), f"background job {pid} survived the timeout"
 
 
 def test_timeout_returns_partial_output(small_cap):
     r = run_command("echo partial; sleep 5", timeout=1)
     assert r["exit_code"] == -1
     assert r["stdout"] == "partial\n"
+
+
+# --- bash has exited, a job it backgrounded has not -----------------------------
+def test_background_job_does_not_hold_the_call_to_the_deadline(small_cap, leftover):
+    """bash prints and exits at once, but the job it started holds the pipes open.
+    The call used to wait for pipe EOF, report a timeout and kill the job."""
+    started = time.monotonic()
+    r = run_command("sleep 30 & echo $!; echo started", timeout=10)
+    elapsed = time.monotonic() - started
+    pid = _first_pid(r["stdout"])
+    leftover.append(pid)
+    assert elapsed < 2, f"returned after {elapsed:.1f}s"
+    assert r["exit_code"] == 0
+    assert "started" in r["stdout"]
+    assert "timed out" not in r["stderr"]
+    assert r["error"] is None
+
+
+def test_background_job_is_left_running(small_cap, leftover):
+    """The command finished from the caller's view; the job it started is not killed."""
+    r = run_command("sleep 30 & echo $!", timeout=10)
+    pid = _first_pid(r["stdout"])
+    leftover.append(pid)
+    assert psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+
+
+def test_background_job_keeps_bash_exit_code(small_cap, leftover):
+    r = run_command("sleep 30 & echo $!; exit 3", timeout=10)
+    leftover.append(_first_pid(r["stdout"]))
+    assert r["exit_code"] == 3
+
+
+def test_output_bash_wrote_last_is_still_collected(small_cap, leftover):
+    r = run_command("sleep 30 & echo $!; sleep 0.3; echo late", timeout=10)
+    leftover.append(_first_pid(r["stdout"]))
+    assert r["stdout"].endswith("late\n")
+
+
+def test_timeout_logged_when_bash_itself_is_still_running(recorder, small_cap, leftover):
+    r = run_command("sleep 30 & echo $!; sleep 30", timeout=1)
+    leftover.append(_first_pid(r["stdout"]))
+    assert len(recorder.of("run_command.timeout")) == 1
 
 
 # --- interaction with the default cap ----------------------------------------
