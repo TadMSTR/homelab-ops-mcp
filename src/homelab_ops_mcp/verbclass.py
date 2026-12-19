@@ -115,10 +115,13 @@ _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "time": frozenset({"-f", "--format", "-o", "--output"}),
     "xargs": frozenset(
         {"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"}
-        | {"--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter"}
+        | {"--max-args", "--max-procs", "--max-chars", "--delimiter"}
         | {"--arg-file", "--process-slot-var"}
+        # `--max-lines` is not here: its argument is optional, so it binds only
+        # as `--max-lines=N`, and `xargs --max-lines git push` runs `git push`.
     ),
-    "flock": frozenset({"-w", "--timeout", "-E", "--conflict-exit-code"}),
+    # `--wait` is flock's alias of `--timeout`, in its man page but not `--help`.
+    "flock": frozenset({"-w", "--timeout", "--wait", "-E", "--conflict-exit-code"}),
     "ssh": frozenset(
         {"-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l"}
         | {"-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"}
@@ -550,6 +553,35 @@ def _command_value(name: str, value: str, after: list[str]) -> list[str]:
     return [value, *after] if name in _SPLICING_WRAPPERS else [value]
 
 
+def _su_after_user(
+    args: list[str], value_flags: frozenset[str], command_flags: frozenset[str]
+) -> tuple[list[str], bool] | None:
+    """The command `su` runs from the arguments after its user, or None.
+
+    su's getopt reads options anywhere on its command line, so `su bot -l -c
+    "git push"` runs the push as surely as `su bot -c "git push"`: every option
+    up to `--` is read with su's own tables. After `--` the arguments go to the
+    user's shell, where `su bot -- -c "git push"` is `sh -c "git push"`.
+    """
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        i += 1
+        if tok == "--":
+            return (["sh", *args[i:]], False) if i < len(args) else None
+        if not tok.startswith("-"):
+            continue
+        kind, inline = _wrapper_option(tok, value_flags, command_flags)
+        if kind == "command":
+            if inline is not None:
+                return [inline], True
+            if i < len(args):
+                return [args[i]], True
+        if kind == "value" and inline is None:
+            i += 1
+    return None
+
+
 def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
     """Drop leading env assignments, reserved words and wrappers (sudo, env, time, ...).
 
@@ -590,7 +622,12 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
                     i += 1
             # ...then its positional arguments, so the command itself is reached.
             i += _WRAPPER_POSITIONAL_ARGS.get(name, 0)
-            # `su user -c "..."` and `flock lock -c "..."` put the flag after them.
+            if name == "su":
+                command = _su_after_user(seg[i:], value_flags, command_flags)
+                if command is not None:
+                    return command
+                continue
+            # `flock lock -c "..."` puts the flag after the lock: only the next token.
             if i < len(seg) and seg[i].startswith("-"):
                 kind, inline = _wrapper_option(seg[i], frozenset(), command_flags)
                 if kind == "command" and inline is not None:

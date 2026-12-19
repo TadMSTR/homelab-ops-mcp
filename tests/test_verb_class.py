@@ -534,3 +534,54 @@ def test_long_value_flag_every_spelling(command, expected):
 )
 def test_long_option_abbreviations(command, expected):
     assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # su reads its options anywhere, so they can sit between the user and -c
+        ("su bot -l -c 'git push'", GIT_WRITE),
+        ("su bot --login -c 'git push'", GIT_WRITE),
+        ("su bot -s /bin/sh -c 'git push'", GIT_WRITE),
+        ("su bot -s/bin/sh -c 'git push'", GIT_WRITE),
+        ("su bot --shell=/bin/sh -c 'git push'", GIT_WRITE),
+        ("su bot -m -c 'git push'", GIT_WRITE),
+        ("su bot -lm -c 'git push'", GIT_WRITE),
+        ("su bot -lc 'git push'", GIT_WRITE),
+        ("su bot -l -s /bin/sh --command='git push'", GIT_WRITE),
+        ("su -l bot -m -c 'git push'", GIT_WRITE),
+        ("su bot -l -c 'git status'", GIT_READ),
+        # after `--` the arguments go to the user's shell: `sh -c 'git push'`
+        ("su bot -- -c 'git push'", GIT_WRITE),
+        ("su bot -l -- -c 'git push'", GIT_WRITE),
+        # a value option's value is not read as the command flag
+        ("su bot -s -c 'git push'", OTHER),
+        # controls: no command option anywhere
+        ("su bot -l", OTHER),
+        ("su bot -l -s /bin/sh", OTHER),
+        ("su bot --", OTHER),
+        ("su bot -l -c 'ls'", OTHER),
+    ],
+)
+def test_su_options_after_the_user(command, expected):
+    assert classify_verb(command) == expected
+
+
+# Expected values from the tools themselves, not from the option tables, so a
+# wrong table entry fails here (_value_flag_rows derives its rows from them).
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # xargs --max-lines takes an optional argument: only `=N` binds it
+        ("xargs --max-lines git push", GIT_WRITE),
+        ("xargs --max-line git push", GIT_WRITE),
+        ("xargs --max-lines=1 git push", GIT_WRITE),
+        # flock --wait is --timeout's alias, so it takes a value
+        ("flock --wait 5 /tmp/l git push", GIT_WRITE),
+        ("flock --wa 5 /tmp/l git push", GIT_WRITE),
+        ("flock --wait=5 /tmp/l git push", GIT_WRITE),
+        ("flock -w 5 /tmp/l git push", GIT_WRITE),
+    ],
+)
+def test_wrapper_options_as_the_tools_read_them(command, expected):
+    assert classify_verb(command) == expected
