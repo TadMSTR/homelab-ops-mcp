@@ -553,33 +553,52 @@ def _command_value(name: str, value: str, after: list[str]) -> list[str]:
     return [value, *after] if name in _SPLICING_WRAPPERS else [value]
 
 
-def _su_after_user(
+def _su_commands(
     args: list[str], value_flags: frozenset[str], command_flags: frozenset[str]
-) -> tuple[list[str], bool] | None:
-    """The command `su` runs from the arguments after its user, or None.
+) -> list[str]:
+    """Every command line `su` could run, from the arguments after `su`.
 
-    su's getopt reads options anywhere on its command line, so `su bot -l -c
-    "git push"` runs the push as surely as `su bot -c "git push"`: every option
-    up to `--` is read with su's own tables. After `--` the arguments go to the
-    user's shell, where `su bot -- -c "git push"` is `sh -c "git push"`.
+    su's getopt reads options anywhere on its command line, before or after the
+    user (`su bot -l -c "git push"`), and a later `-c` replaces an earlier one,
+    so `su bot -c ls -c "git push"` runs the push. Every command option up to
+    `--` is collected, not only the first, so a decoy can't hide the real one.
+    After `--` the arguments go to the user's shell: `su bot -- -c "git push"`
+    is `sh -c "git push"`.
     """
+    commands: list[str] = []
+    user_seen = False
     i = 0
     while i < len(args):
         tok = args[i]
         i += 1
         if tok == "--":
-            return (["sh", *args[i:]], False) if i < len(args) else None
+            rest = args[i:] if user_seen else args[i + 1 :]
+            if rest:
+                commands.append(shlex.join(["sh", *rest]))
+            break
         if not tok.startswith("-"):
+            user_seen = True
             continue
         kind, inline = _wrapper_option(tok, value_flags, command_flags)
         if kind == "command":
             if inline is not None:
-                return [inline], True
-            if i < len(args):
-                return [args[i]], True
-        if kind == "value" and inline is None:
+                commands.append(inline)
+            elif i < len(args):
+                commands.append(args[i])
+                i += 1
+        elif kind == "value" and inline is None:
             i += 1
-    return None
+    return commands
+
+
+def _command_lines(commands: list[str]) -> list[str]:
+    """Several candidate command lines as one segment list to parse again."""
+    out: list[str] = []
+    for command in commands:
+        if out:
+            out.append(";")
+        out.append(command)
+    return out
 
 
 def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
@@ -606,6 +625,10 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
             value_flags = _WRAPPER_VALUE_FLAGS.get(name, frozenset())
             command_flags = _WRAPPER_COMMAND_FLAGS.get(name, frozenset())
             plain_long = _WRAPPER_PLAIN_LONG.get(name, frozenset())
+            if name == "su":
+                commands = _su_commands(seg[i:], value_flags, command_flags)
+                if commands:
+                    return _command_lines(commands), True
             # Skip that wrapper's own flags (and a value for the ones that take one).
             while i < len(seg) and seg[i].startswith("-"):
                 flag = seg[i]
@@ -623,10 +646,7 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
             # ...then its positional arguments, so the command itself is reached.
             i += _WRAPPER_POSITIONAL_ARGS.get(name, 0)
             if name == "su":
-                command = _su_after_user(seg[i:], value_flags, command_flags)
-                if command is not None:
-                    return command
-                continue
+                continue  # _su_commands found no command option anywhere
             # OpenSSH reads its options again after the host, up to the first
             # non-option: `ssh host -p 22 git push` runs `git push` remotely.
             if name == "ssh":

@@ -554,6 +554,16 @@ def test_long_option_abbreviations(command, expected):
         # after `--` the arguments go to the user's shell: `sh -c 'git push'`
         ("su bot -- -c 'git push'", GIT_WRITE),
         ("su bot -l -- -c 'git push'", GIT_WRITE),
+        # a later -c replaces an earlier one in su, so a decoy can't hide it
+        ("su bot -c 'ls' -c 'git push'", GIT_WRITE),
+        ("su -c 'ls' bot -c 'git push'", GIT_WRITE),
+        ("su -c 'ls' -c 'git push' bot", GIT_WRITE),
+        ("su bot -c 'ls' --session-command='git push'", GIT_WRITE),
+        ("su bot -c 'git push' -c 'ls'", GIT_WRITE),
+        ("su bot -c 'ls' -- -c 'git push'", GIT_WRITE),
+        # `--` before the user: the next word is the user, the rest the shell's
+        ("su -- bot -c 'git push'", GIT_WRITE),
+        ("su -- -c 'git push'", OTHER),
         # a value option's value is not read as the command flag
         ("su bot -s -c 'git push'", OTHER),
         # controls: no command option anywhere
