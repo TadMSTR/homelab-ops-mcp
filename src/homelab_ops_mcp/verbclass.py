@@ -101,6 +101,7 @@ _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
         {"-u", "-g", "-p", "-C", "-D", "-h", "-r", "-t", "-T", "-U"}
         | {"--user", "--group", "--prompt", "--close-from", "--chdir", "--host"}
         | {"--role", "--type", "--command-timeout", "--other-user"}
+        | {"-R", "--chroot", "-c", "--login-class", "-a", "--auth-type"}
     ),
     "doas": frozenset({"-u", "-C"}),
     # `-S` is not here: its value is the command itself (_WRAPPER_COMMAND_FLAGS).
@@ -129,10 +130,15 @@ _WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
 #: Wrapper options whose value is a whole command line: `su -c "git push" user`,
 #: `env -S "git push"`, `flock -c "git push" lock`.
 _WRAPPER_COMMAND_FLAGS: dict[str, frozenset[str]] = {
-    "su": frozenset({"-c", "--command"}),
+    "su": frozenset({"-c", "--command", "--session-command"}),
     "env": frozenset({"-S", "--split-string"}),
     "flock": frozenset({"-c", "--command"}),
 }
+
+#: Wrappers whose command-line option is spliced in ahead of the arguments after
+#: it, rather than replacing them: `env -S 'A=1' git push` runs `A=1 git push`.
+#: For `su -c` and `flock -c` the arguments after the value are a user or a lock.
+_SPLICING_WRAPPERS = frozenset({"env"})
 
 #: Wrappers that join their arguments with spaces and hand the result to a shell
 #: again, so a quoted payload is a command line, not a program name:
@@ -490,6 +496,40 @@ def _segments(tokens: list[str]) -> list[list[str]]:
     return out
 
 
+def _wrapper_option(
+    tok: str, value_flags: frozenset[str], command_flags: frozenset[str]
+) -> tuple[str, str | None]:
+    """Read one wrapper option the way getopt does.
+
+    Returns ``(kind, inline)``: kind is ``"command"`` or ``"value"`` when the
+    option takes a value, else ``"plain"``; ``inline`` is the value when it is
+    in the same token (``--command=X``, ``-cX``, ``-lcX``), or None when it is
+    the next token. Every spelling of an option has to be read alike, or the
+    one left out hides the command (``su --command='git push'``).
+    """
+    if tok.startswith("--"):
+        name, sep, val = tok.partition("=")
+        inline = val if sep else None
+        if name in command_flags:
+            return "command", inline
+        if name in value_flags:
+            return "value", inline
+        return "plain", None
+    # A cluster of short options: the first that takes a value takes the rest.
+    for j in range(1, len(tok)):
+        flag = "-" + tok[j]
+        if flag in command_flags:
+            return "command", tok[j + 1 :] or None
+        if flag in value_flags:
+            return "value", tok[j + 1 :] or None
+    return "plain", None
+
+
+def _command_value(name: str, value: str, after: list[str]) -> list[str]:
+    """The command a wrapper's command-line option runs (see _SPLICING_WRAPPERS)."""
+    return [value, *after] if name in _SPLICING_WRAPPERS else [value]
+
+
 def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
     """Drop leading env assignments, reserved words and wrappers (sudo, env, time, ...).
 
@@ -519,15 +559,23 @@ def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool]:
                 i += 1
                 if flag == "--":
                     break
-                if flag in command_flags and i < len(seg):
-                    return [seg[i]], True
-                if flag in value_flags and i < len(seg):
+                kind, inline = _wrapper_option(flag, value_flags, command_flags)
+                if kind == "command":
+                    if inline is not None:
+                        return _command_value(name, inline, seg[i:]), True
+                    if i < len(seg):
+                        return _command_value(name, seg[i], seg[i + 1 :]), True
+                if kind == "value" and inline is None and i < len(seg):
                     i += 1
             # ...then its positional arguments, so the command itself is reached.
             i += _WRAPPER_POSITIONAL_ARGS.get(name, 0)
             # `su user -c "..."` and `flock lock -c "..."` put the flag after them.
-            if i + 1 < len(seg) and seg[i] in command_flags:
-                return [seg[i + 1]], True
+            if i < len(seg) and seg[i].startswith("-"):
+                kind, inline = _wrapper_option(seg[i], frozenset(), command_flags)
+                if kind == "command" and inline is not None:
+                    return [inline], True
+                if kind == "command" and i + 1 < len(seg):
+                    return [seg[i + 1]], True
             continue
         break
     return seg[i:], reparse

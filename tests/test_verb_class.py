@@ -14,6 +14,7 @@ import pytest
 from homelab_ops_mcp import logging as hlog
 from homelab_ops_mcp import server
 from homelab_ops_mcp.verbclass import (
+    _WRAPPER_COMMAND_FLAGS,
     GH_READ,
     GH_WRITE,
     GIT_READ,
@@ -406,4 +407,87 @@ def test_compound_syntax_does_not_hide_a_write(command, expected):
     ],
 )
 def test_wrapper_payloads_and_option_values(command, expected):
+    assert classify_verb(command) == expected
+
+
+# Every command-bearing wrapper option, in every spelling getopt accepts: one
+# spelling left out hides the command it carries. Generated from the table, so
+# a flag added there is covered here without a new row.
+_COMMAND_FLAG_PLACES = {
+    "su": ["su {opt} bot", "su bot {opt}"],
+    "env": ["env {opt}"],
+    "flock": ["flock {opt} /tmp/l", "flock /tmp/l {opt}"],
+}
+
+
+def _spellings(flag: str, payload: str) -> list[str]:
+    if flag.startswith("--"):
+        return [f"{flag} '{payload}'", f"{flag}='{payload}'"]
+    return [f"{flag} '{payload}'", f"{flag}'{payload}'"]
+
+
+def _command_flag_rows():
+    for name, flags in sorted(_WRAPPER_COMMAND_FLAGS.items()):
+        for flag in sorted(flags):
+            for place in _COMMAND_FLAG_PLACES[name]:
+                for payload, expected in (("git push", GIT_WRITE), ("git status", GIT_READ)):
+                    for opt in _spellings(flag, payload):
+                        yield place.format(opt=opt), expected
+
+
+def test_every_command_flag_has_a_place():
+    assert set(_COMMAND_FLAG_PLACES) == set(_WRAPPER_COMMAND_FLAGS)
+
+
+@pytest.mark.parametrize(("command", "expected"), list(_command_flag_rows()))
+def test_command_flag_every_spelling(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # a cluster of short options: the last one carries the command
+        ("su -lc 'git push' bot", GIT_WRITE),
+        ("env -iS 'git push'", GIT_WRITE),
+        ("flock -xc 'git push' /tmp/l", GIT_WRITE),
+        # value options, spelled with = or attached, and in a cluster
+        ("sudo -R / git push", GIT_WRITE),
+        ("sudo -R/ git push", GIT_WRITE),
+        ("sudo --chroot=/ git push", GIT_WRITE),
+        ("sudo -c default git push", GIT_WRITE),
+        ("sudo --login-class=default git push", GIT_WRITE),
+        ("timeout --signal=KILL 30 git push", GIT_WRITE),
+        ("timeout -sKILL 30 git push", GIT_WRITE),
+        ("env -uHOME git push", GIT_WRITE),
+        ("env --unset=HOME git push", GIT_WRITE),
+        ("xargs -0n 1 git push", GIT_WRITE),
+        ("ssh -oBatchMode=yes host git push", GIT_WRITE),
+        # controls
+        ("sudo -R / ls", OTHER),
+        ("su -c 'ls' bot", OTHER),
+    ],
+)
+def test_option_spellings(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # `env -S` splices its value in ahead of the arguments after it; it does
+        # not replace them. These were writes before -S was read as a command.
+        ("env -S 'A=1' git push", GIT_WRITE),
+        ("env -S 'A=1 B=2' git push", GIT_WRITE),
+        ("env -S 'env' git push", GIT_WRITE),
+        ("env -S 'git' push", GIT_WRITE),
+        ("env -S'A=1' git push", GIT_WRITE),
+        ("env --split-string='A=1' git push", GIT_WRITE),
+        ("env -S 'A=1' git status", GIT_READ),
+        # su and flock do not splice: what follows the value is a user or a lock
+        ("su -c 'ls' git", OTHER),
+        ("flock -c 'ls' git", OTHER),
+    ],
+)
+def test_split_string_keeps_the_arguments_after_it(command, expected):
     assert classify_verb(command) == expected
