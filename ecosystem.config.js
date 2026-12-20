@@ -1,5 +1,9 @@
-// Paths are derived, not written out: the checkout is wherever this file is, and logs go
-// to ~/logs. Adjust LOG_FILE if your host keeps logs elsewhere.
+// This file is forge's deployment of the server, so its paths are absolute, not derived from
+// __dirname: forge recreates the process from a copy of this file in a scratch directory, where
+// __dirname is that directory. The script is the release forge-deploy builds,
+// /opt/venvs/system-ops/current -> releases/<sha> (a fresh venv per commit from uv.lock, with the
+// telemetry extra), not this checkout; its .venv is the dev environment. Logs go to ~/logs.
+// Adjust the paths and LOG_FILE for another host.
 const os = require("os");
 const path = require("path");
 
@@ -9,11 +13,14 @@ module.exports = {
   apps: [
     {
       name: "system-ops",
-      // run-hardened.sh sets `ulimit -c 0` before exec'ing the venv python3 server —
-      // PM2 fork_mode has no native ulimit option (HLOPS-1 audit LOW: no core dumps on crash).
-      script: path.join(__dirname, "run-hardened.sh"),
+      // The console script the package installs, run directly. There is no wrapper: PM2
+      // fork_mode has no ulimit option, and since 0.5.2 main() sets RLIMIT_CORE to 0, soft
+      // and hard, before anything else (HLOPS-1 audit LOW: no core dumps on crash), which
+      // replaced run-hardened.sh's `ulimit -c 0`. Changing script, cwd or args needs
+      // `pm2 delete` + `pm2 start`: `pm2 restart` reuses the config PM2 already holds.
+      script: "/opt/venvs/system-ops/current/bin/homelab-ops-mcp",
       args: ["--host", "127.0.0.1", "--port", "8282"],
-      cwd: __dirname,
+      cwd: "/opt/venvs/system-ops",
       interpreter: "none",
 
       // Declared explicitly, and deliberately minimal.

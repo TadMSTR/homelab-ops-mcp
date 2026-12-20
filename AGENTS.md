@@ -1,6 +1,6 @@
 # AGENTS.md — homelab-ops-mcp
 
-MCP server that gives AI agents shell access, file read/write, and process inspection on a local host. Built with FastMCP, deployed via PM2 (venv `python server.py`), served over streamable HTTP.
+MCP server that gives AI agents shell access, file read/write, and process inspection on a local host. Built with FastMCP, deployed via PM2 (the `homelab-ops-mcp` console script from a release venv, see `ecosystem.config.js`), served over streamable HTTP.
 
 ## What it does
 

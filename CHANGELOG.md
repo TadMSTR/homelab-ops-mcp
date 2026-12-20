@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **`ecosystem.config.js` runs an installed release.** PM2 starts
+  `/opt/venvs/system-ops/current/bin/homelab-ops-mcp` with cwd `/opt/venvs/system-ops` and
+  absolute paths throughout, instead of the checkout's interpreter through a wrapper. The
+  checkout's `.venv` is now the development environment only. `tests/test_ecosystem.py` pins the
+  release script and cwd, and that no path is relative or goes through a wrapper.
+
+### Removed
+
+- **`run-hardened.sh`.** 0.5.2 sets `RLIMIT_CORE` to `(0, 0)` in `main()`, which replaces the
+  wrapper's `ulimit -c 0`.
+
 ## [0.5.2] — 2026-12-19
 
 Fixes six findings from a code review of 0.5.1 (`0cb121a8`) and the further findings from
