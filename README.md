@@ -148,12 +148,16 @@ The server disables core dumps itself from 0.5.2: the first thing `main()` does 
 child can write one or raise the limit again (a child that gains root through `sudo` can).
 If the limit can't be set, it logs one warning and starts anyway.
 
-The repo's `ecosystem.config.js` is a worked example. It starts the server through
-`run-hardened.sh`, which sets `ulimit -c 0` and then execs the venv's Python. Since 0.5.2
-starting the console script directly is equivalent once `main()` runs; the wrapper also
-covers interpreter start-up and module imports, which happen before it. Adjust
-its paths to your checkout. Every setting has a safe default, so its `env` block declares only what that
-deployment sets differently.
+The repo's `ecosystem.config.js` is forge's deployment, and a worked example. It runs the
+console script from a venv outside the checkout, `/opt/venvs/system-ops/current/bin/homelab-ops-mcp`,
+where `current` is a symlink to `releases/<commit>`: a venv built from that commit's `uv.lock`
+with `uv sync --frozen --no-dev --no-editable --extra telemetry`. On forge,
+`forge-deploy system-ops` builds the release and moves `current`; a pull or an edit in the
+checkout changes nothing that runs, and the checkout's `.venv` is only the dev environment.
+A change to the ecosystem file itself needs `pm2 delete` + `pm2 start`, because `pm2 restart`
+reuses the configuration PM2 already holds. Its paths are absolute, so adjust them for another
+host. Every setting has a safe default, so its `env` block declares only what that deployment
+sets differently.
 
 ### Behind scoped-mcp
 

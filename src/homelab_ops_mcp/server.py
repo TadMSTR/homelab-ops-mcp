@@ -1539,7 +1539,7 @@ def main() -> None:
     """Console entry point — parse CLI args and start the streamable-http server."""
     # First, before anything parses input, binds or reads a secret. Interpreter
     # start-up and the imports above have run already: only a wrapper that sets
-    # the limit before exec (run-hardened.sh) covers those.
+    # the limit before exec (a shell `ulimit -c 0`) covers those.
     _disable_core_dumps()
 
     import argparse
