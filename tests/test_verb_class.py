@@ -14,6 +14,9 @@ import pytest
 from homelab_ops_mcp import logging as hlog
 from homelab_ops_mcp import server
 from homelab_ops_mcp.verbclass import (
+    _WRAPPER_COMMAND_FLAGS,
+    _WRAPPER_POSITIONAL_ARGS,
+    _WRAPPER_VALUE_FLAGS,
     GH_READ,
     GH_WRITE,
     GIT_READ,
@@ -322,3 +325,339 @@ def test_classification_is_bounded_in_time():
 def test_recursion_is_depth_bounded():
     nested = 'bash -c "' * 12 + "git push" + '"' * 12
     assert classify_verb(nested) in VERB_CLASSES  # terminates, whatever it decides
+
+
+# ---------------------------------------------------------------------------
+# Code review 2026-12 — ordinary git writes that still read as `other`
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # git's own `-c` sets a config value, and `commit -c` reuses a message. Neither
+        # carries a command, but the generic `-c` scan ran first and read the config
+        # key as the command name.
+        ("git -c user.name=bot commit -m wip", GIT_WRITE),
+        ("git -c a.b=c -c d.e=f push", GIT_WRITE),
+        ("git commit -c ORIG_HEAD", GIT_WRITE),
+        ("git -c core.sshCommand=x push", GIT_WRITE),
+        ("git -c core.pager=cat log", GIT_READ),
+    ],
+)
+def test_git_own_c_flag_is_not_a_nested_command(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # reserved words that open a command list
+        ("for r in a; do git push; done", GIT_WRITE),
+        ("if true; then git push origin main; fi", GIT_WRITE),
+        ("if x; then :; else git push; fi", GIT_WRITE),
+        ("if x; then :; elif git push; then :; fi", GIT_WRITE),
+        ("while true; do git push; done", GIT_WRITE),
+        ("until git push; do sleep 1; done", GIT_WRITE),
+        ("case x in a) git push;; esac", GIT_WRITE),
+        # operators shlex merges into one punctuation token
+        ("git status |& git push", GIT_WRITE),
+        ("cat <(git push)", GIT_WRITE),
+        ("tee >(git push)", GIT_WRITE),
+        ("true&&(git push)", GIT_WRITE),
+        # controls: unchanged
+        ("(git push)", GIT_WRITE),
+        ("{ git push; }", GIT_WRITE),
+        ("git status && git push", GIT_WRITE),
+        ("git status 2>&1 | cat", GIT_READ),
+        ("if true; then git status; fi", GIT_READ),
+    ],
+)
+def test_compound_syntax_does_not_hide_a_write(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # a quoted payload is re-parsed by the shell eval/ssh hand it to
+        ('eval "git push"', GIT_WRITE),
+        ("ssh host 'cd /srv/r && git push'", GIT_WRITE),
+        ("ssh host 'git status'", GIT_READ),
+        ("eval git log", GIT_READ),
+        # wrapper options that take a value, per wrapper
+        ("xargs -I {} git push origin {}", GIT_WRITE),
+        ("timeout -s KILL 30 git push", GIT_WRITE),
+        ("timeout -k 5 30 git push", GIT_WRITE),
+        ("env -C /tmp git push", GIT_WRITE),
+        ("env -u HOME git push", GIT_WRITE),
+        ("ssh -p 22 -o BatchMode=yes host git push", GIT_WRITE),
+        ("sudo -i git push", GIT_WRITE),
+        ("sudo -u bot -- git push", GIT_WRITE),
+        # options whose value is the command line itself
+        ("su -c 'git push' bot", GIT_WRITE),
+        ("su bot -c 'git push'", GIT_WRITE),
+        ("env -S 'git push'", GIT_WRITE),
+        ("flock /tmp/l -c 'git push'", GIT_WRITE),
+        # controls
+        ("ssh host git push", GIT_WRITE),
+        ("ssh host bash -c 'git push'", GIT_WRITE),
+        ("timeout 30 ls", OTHER),
+        # a quoted argument to an ordinary command is still not a command
+        ("grep -c 'git push' log.txt", OTHER),
+        ("echo 'git push'", OTHER),
+    ],
+)
+def test_wrapper_payloads_and_option_values(command, expected):
+    assert classify_verb(command) == expected
+
+
+# Every command-bearing wrapper option, in every spelling getopt accepts: one
+# spelling left out hides the command it carries. Generated from the table, so
+# a flag added there is covered here without a new row.
+_COMMAND_FLAG_PLACES = {
+    "su": ["su {opt} bot", "su bot {opt}"],
+    "env": ["env {opt}"],
+    "flock": ["flock {opt} /tmp/l", "flock /tmp/l {opt}"],
+}
+
+
+def _spellings(flag: str, payload: str) -> list[str]:
+    if flag.startswith("--"):
+        # getopt_long also takes an abbreviation: one character short is still
+        # a prefix of this option only, in every table this is generated from.
+        return [f"{opt}{sep}'{payload}'" for opt in (flag, flag[:-1]) for sep in (" ", "=")]
+    return [f"{flag} '{payload}'", f"{flag}'{payload}'"]
+
+
+def _command_flag_rows():
+    for name, flags in sorted(_WRAPPER_COMMAND_FLAGS.items()):
+        for flag in sorted(flags):
+            for place in _COMMAND_FLAG_PLACES[name]:
+                for payload, expected in (("git push", GIT_WRITE), ("git status", GIT_READ)):
+                    for opt in _spellings(flag, payload):
+                        yield place.format(opt=opt), expected
+
+
+def test_every_command_flag_has_a_place():
+    assert set(_COMMAND_FLAG_PLACES) == set(_WRAPPER_COMMAND_FLAGS)
+
+
+@pytest.mark.parametrize(("command", "expected"), list(_command_flag_rows()))
+def test_command_flag_every_spelling(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # a cluster of short options: the last one carries the command
+        ("su -lc 'git push' bot", GIT_WRITE),
+        ("env -iS 'git push'", GIT_WRITE),
+        ("flock -xc 'git push' /tmp/l", GIT_WRITE),
+        # value options, spelled with = or attached, and in a cluster
+        ("sudo -R / git push", GIT_WRITE),
+        ("sudo -R/ git push", GIT_WRITE),
+        ("sudo --chroot=/ git push", GIT_WRITE),
+        ("sudo -c default git push", GIT_WRITE),
+        ("sudo --login-class=default git push", GIT_WRITE),
+        ("timeout --signal=KILL 30 git push", GIT_WRITE),
+        ("timeout -sKILL 30 git push", GIT_WRITE),
+        ("env -uHOME git push", GIT_WRITE),
+        ("env --unset=HOME git push", GIT_WRITE),
+        ("xargs -0n 1 git push", GIT_WRITE),
+        ("ssh -oBatchMode=yes host git push", GIT_WRITE),
+        # controls
+        ("sudo -R / ls", OTHER),
+        ("su -c 'ls' bot", OTHER),
+    ],
+)
+def test_option_spellings(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # `env -S` splices its value in ahead of the arguments after it; it does
+        # not replace them. These were writes before -S was read as a command.
+        ("env -S 'A=1' git push", GIT_WRITE),
+        ("env -S 'A=1 B=2' git push", GIT_WRITE),
+        ("env -S 'env' git push", GIT_WRITE),
+        ("env -S 'git' push", GIT_WRITE),
+        ("env -S'A=1' git push", GIT_WRITE),
+        ("env --split-string='A=1' git push", GIT_WRITE),
+        ("env -S 'A=1' git status", GIT_READ),
+        # su and flock do not splice: what follows the value is a user or a lock
+        ("su -c 'ls' git", OTHER),
+        ("flock -c 'ls' git", OTHER),
+    ],
+)
+def test_split_string_keeps_the_arguments_after_it(command, expected):
+    assert classify_verb(command) == expected
+
+
+# Every long value option, full and abbreviated, with its value in the next
+# token or after `=`: read as a plain flag, the value would be taken for the
+# command. Generated from the table, like the command flags above.
+def _value_flag_rows():
+    for name, flags in sorted(_WRAPPER_VALUE_FLAGS.items()):
+        positional = " x" * _WRAPPER_POSITIONAL_ARGS.get(name, 0)
+        for flag in sorted(f for f in flags if f.startswith("--")):
+            for opt in (flag, flag[:-1]):
+                for sep in (" ", "="):
+                    yield f"{name} {opt}{sep}v{positional} git push", GIT_WRITE
+
+
+@pytest.mark.parametrize(("command", "expected"), list(_value_flag_rows()))
+def test_long_value_flag_every_spelling(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # an abbreviated command option, before and after the positional
+        ("su --comm 'git push' bot", GIT_WRITE),
+        ("su bot --comm 'git push'", GIT_WRITE),
+        ("flock /tmp/l --comm 'git push'", GIT_WRITE),
+        ("env --split 'git push'", GIT_WRITE),
+        # an exact plain name wins over a longer value option it prefixes
+        ("sudo --login git push", GIT_WRITE),
+        # value options that had a short spelling only, or none
+        ("env -a name git push", GIT_WRITE),
+        # controls: a plain long option, and `--` alone, take nothing
+        ("timeout --verbose 30 git push", GIT_WRITE),
+        ("sudo -- git push", GIT_WRITE),
+        ("su bot -- 'git push'", OTHER),
+    ],
+)
+def test_long_option_abbreviations(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # su reads its options anywhere, so they can sit between the user and -c
+        ("su bot -l -c 'git push'", GIT_WRITE),
+        ("su bot --login -c 'git push'", GIT_WRITE),
+        ("su bot -s /bin/sh -c 'git push'", GIT_WRITE),
+        ("su bot -s/bin/sh -c 'git push'", GIT_WRITE),
+        ("su bot --shell=/bin/sh -c 'git push'", GIT_WRITE),
+        ("su bot -m -c 'git push'", GIT_WRITE),
+        ("su bot -lm -c 'git push'", GIT_WRITE),
+        ("su bot -lc 'git push'", GIT_WRITE),
+        ("su bot -l -s /bin/sh --command='git push'", GIT_WRITE),
+        ("su -l bot -m -c 'git push'", GIT_WRITE),
+        ("su bot -l -c 'git status'", GIT_READ),
+        # after `--` the arguments go to the user's shell: `sh -c 'git push'`
+        ("su bot -- -c 'git push'", GIT_WRITE),
+        ("su bot -l -- -c 'git push'", GIT_WRITE),
+        # a later -c replaces an earlier one in su, so a decoy can't hide it
+        ("su bot -c 'ls' -c 'git push'", GIT_WRITE),
+        ("su -c 'ls' bot -c 'git push'", GIT_WRITE),
+        ("su -c 'ls' -c 'git push' bot", GIT_WRITE),
+        ("su bot -c 'ls' --session-command='git push'", GIT_WRITE),
+        ("su bot -c 'git push' -c 'ls'", GIT_WRITE),
+        ("su bot -c 'ls' -- -c 'git push'", GIT_WRITE),
+        # each command option is its own line for the shell: shell syntax in a
+        # decoy (a comment, an open quote) doesn't reach the real one after it
+        ("su bot -c 'ls #' -c 'git push'", GIT_WRITE),
+        ("su -c 'ls #' bot -c 'git push'", GIT_WRITE),
+        ("su bot --command='ls #' --command='git push'", GIT_WRITE),
+        ("su bot -lc 'ls #' -lc 'git push'", GIT_WRITE),
+        ("su bot -c 'ls #' -- -c 'git push'", GIT_WRITE),
+        # an open quote in the decoy that the real command's comment closes
+        ('su bot -c "ls \'" -c "git push # \'"', GIT_WRITE),
+        ('su -c "ls \'" bot -c "git push # \'"', GIT_WRITE),
+        ("su bot -c 'ls \"' -c 'git push # \"'", GIT_WRITE),
+        # a comment inside the real command still hides only what follows it
+        ("su bot -c 'ls # git push'", OTHER),
+        ("su bot -c 'ls #' -c 'ls'", OTHER),
+        # `--` before the user: the next word is the user, the rest the shell's
+        ("su -- bot -c 'git push'", GIT_WRITE),
+        ("su -- -c 'git push'", OTHER),
+        # a value option's value is not read as the command flag
+        ("su bot -s -c 'git push'", OTHER),
+        # controls: no command option anywhere
+        ("su bot -l", OTHER),
+        ("su bot -l -s /bin/sh", OTHER),
+        ("su bot --", OTHER),
+        ("su bot -l -c 'ls'", OTHER),
+    ],
+)
+def test_su_options_after_the_user(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # OpenSSH reads its options again after the host (`ssh -G host -p 2222`
+        # reports port 2222), so they can sit between the host and the command
+        ("ssh host -p 22 git push", GIT_WRITE),
+        ("ssh host -p22 git push", GIT_WRITE),
+        ("ssh host -o BatchMode=yes git push", GIT_WRITE),
+        ("ssh host -t 'git push'", GIT_WRITE),
+        ("ssh host -tt -p 22 'cd /r && git push'", GIT_WRITE),
+        ("ssh host -- git push", GIT_WRITE),
+        ("ssh -p 22 host -o BatchMode=yes git push", GIT_WRITE),
+        ("ssh host -t git status", GIT_READ),
+        # controls
+        ("ssh host -p 22 ls", OTHER),
+        ("ssh host -t", OTHER),
+    ],
+)
+def test_ssh_options_after_the_host(command, expected):
+    assert classify_verb(command) == expected
+
+
+# Expected values from the tools themselves, not from the option tables, so a
+# wrong table entry fails here (_value_flag_rows derives its rows from them).
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # xargs --max-lines takes an optional argument: only `=N` binds it
+        ("xargs --max-lines git push", GIT_WRITE),
+        ("xargs --max-line git push", GIT_WRITE),
+        ("xargs --max-lines=1 git push", GIT_WRITE),
+        # flock --wait is --timeout's alias, so it takes a value
+        ("flock --wait 5 /tmp/l git push", GIT_WRITE),
+        ("flock --wa 5 /tmp/l git push", GIT_WRITE),
+        ("flock --wait=5 /tmp/l git push", GIT_WRITE),
+        ("flock -w 5 /tmp/l git push", GIT_WRITE),
+        # ssh -P takes a tag, before or after the host (`ssh -G -P t host` and
+        # `ssh -G host -P t` both report `tag t`)
+        ("ssh -P t host git push", GIT_WRITE),
+        ("ssh host -P t git push", GIT_WRITE),
+        ("ssh -Pt host git push", GIT_WRITE),
+        ("ssh host -P t ls", OTHER),
+    ],
+)
+def test_wrapper_options_as_the_tools_read_them(command, expected):
+    assert classify_verb(command) == expected
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        # `ssh` and `eval` hand their words to a shell, which parses them before an
+        # inner wrapper runs: quoting meant for that shell is removed, and a `;`
+        # carried as a word starts a second command
+        ("ssh host su - bot -c \"'cd /r && git push'\"", GIT_WRITE),
+        ("ssh host su bot -c \"'git push'\"", GIT_WRITE),
+        ("eval su bot -c ls '; git push'", GIT_WRITE),
+        ("ssh host flock /l -c \"'git push'\"", GIT_WRITE),
+        ("eval flock /l -c ls '; git push'", GIT_WRITE),
+        ("eval env -S \"'git push'\"", GIT_WRITE),
+        ("ssh host -p 22 su bot -c \"'git push'\"", GIT_WRITE),
+        ("eval su bot -c \"'git status'\"", GIT_READ),
+        # controls: the outer shell's parse leaves one word, or no write
+        ("ssh host sudo -u bot \"'git push'\"", OTHER),
+        ("ssh host su bot -c ls", OTHER),
+        ("eval su bot -c ls '; echo hi'", OTHER),
+    ],
+)
+def test_inner_wrapper_behind_ssh_or_eval(command, expected):
+    assert classify_verb(command) == expected

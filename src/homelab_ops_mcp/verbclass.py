@@ -92,11 +92,112 @@ _WRAPPER_POSITIONAL_ARGS: dict[str, int] = {
     "su": 1,  # user
 }
 
+#: Each wrapper's own options that consume the following token as a value. Per
+#: wrapper, because one shared set was wrong both ways: `-i` takes a value for
+#: `stdbuf` but not for `sudo`, and `-I`/`-s`/`-C` were missing, so
+#: `xargs -I {} git push` and `timeout -s KILL 30 git push` read as `other`.
+_WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "sudo": frozenset(
+        {"-u", "-g", "-p", "-C", "-D", "-h", "-r", "-t", "-T", "-U"}
+        | {"--user", "--group", "--prompt", "--close-from", "--chdir", "--host"}
+        | {"--role", "--type", "--command-timeout", "--other-user"}
+        | {"-R", "--chroot", "-c", "--login-class", "-a", "--auth-type"}
+    ),
+    "doas": frozenset({"-u", "-C"}),
+    # `-S` is not here: its value is the command itself (_WRAPPER_COMMAND_FLAGS).
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-a", "--argv0"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "ionice": frozenset(
+        {"-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"}
+    ),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+    "time": frozenset({"-f", "--format", "-o", "--output"}),
+    "xargs": frozenset(
+        {"-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"}
+        | {"--max-args", "--max-procs", "--max-chars", "--delimiter"}
+        | {"--arg-file", "--process-slot-var"}
+        # `--max-lines` is not here: its argument is optional, so it binds only
+        # as `--max-lines=N`, and `xargs --max-lines git push` runs `git push`.
+    ),
+    # `--wait` is flock's alias of `--timeout`, in its man page but not `--help`.
+    "flock": frozenset({"-w", "--timeout", "--wait", "-E", "--conflict-exit-code"}),
+    "ssh": frozenset(
+        {"-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l"}
+        | {"-m", "-O", "-o", "-P", "-p", "-Q", "-R", "-S", "-W", "-w"}
+    ),
+    "su": frozenset(
+        {"-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w"} | {"--whitelist-environment"}
+    ),
+    "exec": frozenset({"-a"}),
+}
+
+#: Wrapper options whose value is a whole command line: `su -c "git push" user`,
+#: `env -S "git push"`, `flock -c "git push" lock`.
+_WRAPPER_COMMAND_FLAGS: dict[str, frozenset[str]] = {
+    "su": frozenset({"-c", "--command", "--session-command"}),
+    "env": frozenset({"-S", "--split-string"}),
+    "flock": frozenset({"-c", "--command"}),
+}
+
+#: Long options that take no value but are a prefix of one that does. getopt_long
+#: takes an exact name before an abbreviation, so `sudo --login` is not read as an
+#: abbreviated `--login-class` that would swallow the command after it.
+_WRAPPER_PLAIN_LONG: dict[str, frozenset[str]] = {"sudo": frozenset({"--login"})}
+
+#: Wrappers whose command-line option is spliced in ahead of the arguments after
+#: it, rather than replacing them: `env -S 'A=1' git push` runs `A=1 git push`.
+#: For `su -c` and `flock -c` the arguments after the value are a user or a lock.
+_SPLICING_WRAPPERS = frozenset({"env"})
+
+#: Wrappers that join their arguments with spaces and hand the result to a shell
+#: again, so a quoted payload is a command line, not a program name:
+#: `eval "git push"`, `ssh host 'cd /r && git push'`.
+_REPARSING_WRAPPERS = frozenset({"eval", "ssh"})
+
+#: Reserved words that open a command list. `if true; then git push; fi` puts
+#: `then` at the head of the segment holding the push.
+_RESERVED_PREFIXES = frozenset({"if", "then", "elif", "else", "while", "until", "do"})
+
 #: Options after which the remainder of the segment is itself a command.
+#: `git` and `gh` never reach this scan: they are dispatched first, because git's
+#: own `-c` (`git -c k=v commit`, `git commit -c ORIG_HEAD`) carries no command.
 _COMMAND_BEARING_FLAGS = frozenset({"-exec", "-execdir", "-c", "--command"})
 
-# Shell operators that end one command and begin another.
-_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n", "(", ")", "{", "}", "!"})
+# Shell operators that end one command and begin another. `|&` pipes stderr too,
+# and `<(`/`>(` open a process substitution whose body is a command of its own.
+_SEPARATORS = frozenset(
+    {";", ";;", "&&", "||", "|", "|&", "&", "\n", "(", ")", "{", "}", "!", "<(", ">("}
+)
+
+#: Every operator a punctuation run can be made of, longest first. shlex with
+#: ``punctuation_chars`` merges a run like `&&(` into one token, which then matches
+#: no separator, so _split_operators takes it apart again.
+_OPERATORS: tuple[str, ...] = (
+    "&>>",
+    "<<<",
+    ";;",
+    "&&",
+    "||",
+    "|&",
+    "<(",
+    ">(",
+    ">>",
+    "<<",
+    ">&",
+    "<&",
+    "&>",
+    ">|",
+    "<>",
+    ";",
+    "&",
+    "|",
+    "(",
+    ")",
+    "<",
+    ">",
+)
+_PUNCTUATION = frozenset("();<>|&")
 
 _GIT_READ_SUBCOMMANDS = frozenset(
     {
@@ -368,9 +469,26 @@ def _tokenize(command: str) -> list[str]:
     try:
         lexer = shlex.shlex(normalized, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
-        return list(lexer)
+        return [part for tok in lexer for part in _split_operators(tok)]
     except ValueError:
         return normalized.replace(";", " ; ").replace("|", " | ").replace("&", " & ").split()
+
+
+def _split_operators(tok: str) -> list[str]:
+    """Split a merged punctuation run (`&&(`, `;(`) into its operators, longest first.
+
+    Splitting only adds segment boundaries, so the class can rise toward write but
+    never fall.
+    """
+    if not tok or tok in _OPERATORS or not set(tok) <= _PUNCTUATION:
+        return [tok]
+    out: list[str] = []
+    i = 0
+    while i < len(tok):
+        op = next((o for o in _OPERATORS if tok.startswith(o, i)), tok[i])
+        out.append(op)
+        i += len(op)
+    return out
 
 
 def _segments(tokens: list[str]) -> list[list[str]]:
@@ -388,39 +506,175 @@ def _segments(tokens: list[str]) -> list[list[str]]:
     return out
 
 
-def _strip_prefixes(seg: list[str]) -> list[str]:
-    """Drop leading env assignments and wrapper commands (sudo, env, time, ...)."""
+def _wrapper_option(
+    tok: str,
+    value_flags: frozenset[str],
+    command_flags: frozenset[str],
+    plain_long: frozenset[str] = frozenset(),
+) -> tuple[str, str | None]:
+    """Read one wrapper option the way getopt does.
+
+    Returns ``(kind, inline)``: kind is ``"command"`` or ``"value"`` when the
+    option takes a value, else ``"plain"``; ``inline`` is the value when it is
+    in the same token (``--command=X``, ``-cX``, ``-lcX``), or None when it is
+    the next token. Every spelling of an option has to be read alike, or the
+    one left out hides the command (``su --command='git push'``).
+
+    A long option may also be abbreviated to any prefix that names one option
+    (``--comm`` is ``--command``), as getopt_long allows. A prefix of several is
+    an error to the wrapper itself, so nothing runs and either reading is
+    harmless; the command reading is tried first, toward write.
+    """
+    if tok.startswith("--"):
+        name, sep, val = tok.partition("=")
+        inline = val if sep else None
+        if name in plain_long or len(name) <= 2:
+            return "plain", None
+        if name in command_flags:
+            return "command", inline
+        if name in value_flags:
+            return "value", inline
+        for kind, flags in (("command", command_flags), ("value", value_flags)):
+            if any(f.startswith("--") and f.startswith(name) for f in flags):
+                return kind, inline
+        return "plain", None
+    # A cluster of short options: the first that takes a value takes the rest.
+    for j in range(1, len(tok)):
+        flag = "-" + tok[j]
+        if flag in command_flags:
+            return "command", tok[j + 1 :] or None
+        if flag in value_flags:
+            return "value", tok[j + 1 :] or None
+    return "plain", None
+
+
+def _command_value(name: str, value: str, after: list[str]) -> list[str]:
+    """The command a wrapper's command-line option runs (see _SPLICING_WRAPPERS)."""
+    return [value, *after] if name in _SPLICING_WRAPPERS else [value]
+
+
+def _su_commands(
+    args: list[str], value_flags: frozenset[str], command_flags: frozenset[str]
+) -> list[str]:
+    """Every command line `su` could run, from the arguments after `su`.
+
+    su's getopt reads options anywhere on its command line, before or after the
+    user (`su bot -l -c "git push"`), and a later `-c` replaces an earlier one,
+    so `su bot -c ls -c "git push"` runs the push. Every command option up to
+    `--` is collected, not only the first, and each is a separate command line:
+    _classify_segment classifies each on its own, so shell syntax in a decoy (a
+    `#` comment, an unbalanced quote) can't change how the real one is read.
+    After `--` the arguments go to the user's shell: `su bot -- -c "git push"`
+    is `sh -c "git push"`.
+    """
+    commands: list[str] = []
+    user_seen = False
     i = 0
+    while i < len(args):
+        tok = args[i]
+        i += 1
+        if tok == "--":
+            rest = args[i:] if user_seen else args[i + 1 :]
+            if rest:
+                commands.append(shlex.join(["sh", *rest]))
+            break
+        if not tok.startswith("-"):
+            user_seen = True
+            continue
+        kind, inline = _wrapper_option(tok, value_flags, command_flags)
+        if kind == "command":
+            if inline is not None:
+                commands.append(inline)
+            elif i < len(args):
+                commands.append(args[i])
+                i += 1
+        elif kind == "value" and inline is None:
+            i += 1
+    return commands
+
+
+def _strip_prefixes(seg: list[str]) -> tuple[list[str], bool, bool, str | None]:
+    """Drop leading env assignments, reserved words and wrappers (sudo, env, time, ...).
+
+    Returns the command that is left, whether it is a command *line* to parse
+    again (true after `eval`/`ssh`, which re-join their arguments for a shell, and
+    when a wrapper option carried the command as its value: `env -S "git push"`),
+    whether each of its items is a whole command line of its own (su's
+    candidates, from _su_commands), and the line the first `eval`/`ssh` hands its
+    shell (None without one). That shell parses the line before any wrapper after
+    it runs, so quoting meant for it is removed and a `;` carried as a word starts
+    a second command: `ssh host su bot -c "'git push'"`.
+    """
+    i = 0
+    reparse = False
+    outer_line: str | None = None
     while i < len(seg):
         tok = seg[i]
         if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
             i += 1
             continue
+        if tok in _RESERVED_PREFIXES:
+            i += 1
+            continue
         name = PurePosixPath(tok).name
         if name in _PREFIXES or name in _WRAPPER_POSITIONAL_ARGS:
             i += 1
+            reparse = reparse or name in _REPARSING_WRAPPERS
+            value_flags = _WRAPPER_VALUE_FLAGS.get(name, frozenset())
+            command_flags = _WRAPPER_COMMAND_FLAGS.get(name, frozenset())
+            plain_long = _WRAPPER_PLAIN_LONG.get(name, frozenset())
+            if name == "su":
+                commands = _su_commands(seg[i:], value_flags, command_flags)
+                if commands:
+                    return commands, False, True, outer_line
             # Skip that wrapper's own flags (and a value for the ones that take one).
             while i < len(seg) and seg[i].startswith("-"):
-                takes_value = seg[i] in {
-                    "-u",
-                    "-g",
-                    "-n",
-                    "-S",
-                    "--user",
-                    "--group",
-                    "-p",
-                    "-i",
-                    "-o",
-                    "-l",
-                }
+                flag = seg[i]
                 i += 1
-                if takes_value and i < len(seg):
+                if flag == "--":
+                    break
+                kind, inline = _wrapper_option(flag, value_flags, command_flags, plain_long)
+                if kind == "command":
+                    if inline is not None:
+                        return _command_value(name, inline, seg[i:]), True, False, outer_line
+                    if i < len(seg):
+                        return (
+                            _command_value(name, seg[i], seg[i + 1 :]),
+                            True,
+                            False,
+                            outer_line,
+                        )
+                if kind == "value" and inline is None and i < len(seg):
                     i += 1
             # ...then its positional arguments, so the command itself is reached.
             i += _WRAPPER_POSITIONAL_ARGS.get(name, 0)
+            if name == "su":
+                continue  # _su_commands found no command option anywhere
+            # OpenSSH reads its options again after the host, up to the first
+            # non-option: `ssh host -p 22 git push` runs `git push` remotely.
+            if name == "ssh":
+                while i < len(seg) and seg[i].startswith("-"):
+                    flag = seg[i]
+                    i += 1
+                    if flag == "--":
+                        break
+                    kind, inline = _wrapper_option(flag, value_flags, command_flags)
+                    if kind == "value" and inline is None:
+                        i += 1
+            if name in _REPARSING_WRAPPERS and outer_line is None:
+                outer_line = " ".join(seg[i:])
+            if name == "ssh":
+                continue
+            # `flock lock -c "..."` puts the flag after the lock: only the next token.
+            if i < len(seg) and seg[i].startswith("-"):
+                kind, inline = _wrapper_option(seg[i], frozenset(), command_flags)
+                if kind == "command" and inline is not None:
+                    return [inline], True, False, outer_line
+                if kind == "command" and i + 1 < len(seg):
+                    return [seg[i + 1]], True, False, outer_line
             continue
         break
-    return seg[i:]
+    return seg[i:], reparse, False, outer_line
 
 
 #: git's own global flags that consume the following token as a value.
@@ -523,12 +777,47 @@ def _classify_gh(args: list[str]) -> str:
 
 def _classify_segment(seg: list[str], depth: int) -> str:
     """Classify one already-separated command, recursing into nested payloads."""
-    seg = _strip_prefixes(seg)
+    seg, reparse, lines, outer_line = _strip_prefixes(seg)
+    found = _classify_stripped(seg, reparse, lines, depth)
+    # The line `eval`/`ssh` hands its shell is classified as that shell reads it,
+    # and the more significant class wins, as for the generic re-parse below.
+    if outer_line is not None and depth < _MAX_DEPTH:
+        found = min(found, classify_verb(outer_line, _depth=depth + 1), key=_PRECEDENCE.__getitem__)
+    return found
+
+
+def _classify_stripped(seg: list[str], reparse: bool, lines: bool, depth: int) -> str:
+    """Classify what _strip_prefixes left of a segment."""
     if not seg:
         return OTHER
 
+    # su's command options: each is a separate line for the user's shell, so each
+    # is parsed on its own and the most significant class wins. Joined into one
+    # line, a decoy's `#` or open quote would swallow the real command after it.
+    if lines:
+        if depth >= _MAX_DEPTH:
+            return OTHER
+        found = [classify_verb(line, _depth=depth + 1) for line in seg]
+        return min(found, key=_PRECEDENCE.__getitem__)
+
+    # `eval "git push"`, `ssh host 'cd /r && git push'`: the shell that runs this
+    # joins the words with spaces and parses them again, so do the same. The words
+    # as they stand are classified too, and the more significant class wins: the
+    # re-join drops quoting, and a lost write is the costlier mistake.
+    if reparse and depth < _MAX_DEPTH:
+        rejoined = classify_verb(" ".join(seg), _depth=depth + 1)
+        as_is = _classify_segment(seg, depth + 1)
+        return min(rejoined, as_is, key=_PRECEDENCE.__getitem__)
+
     name = PurePosixPath(seg[0]).name
     rest = seg[1:]
+
+    # Before the command-bearing scan: git's own `-c` takes a config value, and
+    # `git commit -c ORIG_HEAD` a commit, so neither is a nested command.
+    if name == "git":
+        return _classify_git(rest)
+    if name == "gh":
+        return _classify_gh(rest)
 
     # `bash -c "git push"` — the payload is a whole command in one token. Recurse.
     # Without this the most ordinary wrapper on the system reads as `other`, and any
@@ -552,10 +841,6 @@ def _classify_segment(seg: list[str], depth: int) -> str:
                 if tail:
                     return _classify_segment(tail, depth + 1)
 
-    if name == "git":
-        return _classify_git(rest)
-    if name == "gh":
-        return _classify_gh(rest)
     return OTHER
 
 

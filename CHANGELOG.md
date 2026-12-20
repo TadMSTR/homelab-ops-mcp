@@ -1,5 +1,101 @@
 # Changelog
 
+## [0.5.2] — 2026-12-19
+
+Fixes six findings from a code review of 0.5.1 (`0cb121a8`) and the further findings from
+the review of those fixes, and disables core dumps inside the server process.
+
+**`verb_class` counts will move.** Commands that are ordinary git writes used to classify as
+`other` (or `git_read`); they now classify as `git_write`. A rise in `git_write` on the
+`run_command.done` line and metric after upgrading is this fix, not new behaviour.
+
+### Fixed
+
+- **git's own `-c` is not a nested command** (`a13939088c4167db`). `-c` is a command-bearing
+  flag for `su` and `find`, and the generic scan for it ran before the `git` dispatch, so
+  `git -c user.name=x commit`, `git -c core.sshCommand=… push` and `git commit -c ORIG_HEAD`
+  all read the config key or commit as the command name and classified `other`. `git` and
+  `gh` are now dispatched before that scan.
+- **Compound shell syntax no longer hides a write** (`fee3c874a3eb0fbf`). `then`, `do`,
+  `else`, `elif`, `if`, `while` and `until` at the head of a segment are stripped like a
+  prefix, `|&`, `<(`, `>(` and `;;` end a segment, and a punctuation run shlex merges into one
+  token (`&&(`) is split back into its operators. `if …; then git push; fi`,
+  `for …; do git push; done`, `git status |& git push` and `cat <(git push)` are writes.
+- **Wrapper payloads and option values** (`2b1175b772be5faf`). After `eval` and `ssh`, which
+  join their arguments and hand them to a shell, the payload is parsed again as a command line,
+  so `eval "git push"` and `ssh host 'cd /r && git push'` are writes. The more significant of
+  that and the words as they stand wins. Options that take a value are now per wrapper
+  (`xargs -I`, `timeout -s`/`-k`, `env -C`, `ssh -o`, …), where one shared set skipped the
+  wrong tokens, and an option whose value is itself the command (`su -c`, `env -S`,
+  `flock -c`) is classified as one. A quoted argument to an ordinary command
+  (`grep -c 'git push' log`) is still not a command.
+- **A background job no longer turns a finished command into a timeout** (`d22ed785e1833750`).
+  `run_command` waited for pipe EOF, and a job started with `&` inherits the pipes, so
+  `daemon & echo started` blocked to the deadline, returned exit -1 "timed out", and the
+  process-group kill took the job with it. It now watches for `bash` itself to exit, reads
+  the pipes for 0.5 s more, and returns `bash`'s own exit code. The job is left running, as
+  one that redirects its own stdio already was; its pipes are closed, so a job that keeps
+  writing to them gets `SIGPIPE`. The deadline and the output cap still kill the group while
+  `bash` is running.
+- **Every spelling of a wrapper's command and value options is read alike.** Long options
+  written with `=`, short options with the value attached, and short-option clusters are
+  parsed the way getopt parses them, long options abbreviated to a unique prefix
+  included, and the option tables gained the remaining command-bearing and value-taking
+  options of `su`, `sudo`, `env` and `xargs`.
+- **`env -S` keeps the arguments after its value.** Its value is spliced in ahead of them,
+  not in place of them, so a command that follows a split string is classified again, as it
+  was in 0.5.1.
+- **A cap breach after `bash` has exited kills the job's group.** The group is the one saved
+  at spawn; it used to be looked up from `bash`'s pid, which no longer resolves once `bash`
+  is reaped.
+- **`su`'s options are read wherever they sit.** su parses options anywhere on its command
+  line, so options between the user and `-c` (`su bot -l -c …`, `su bot -s /bin/sh -c …`) are
+  now read with su's own option tables, and every command option is read, since a later
+  `-c` replaces an earlier one. Each is classified as a command line of its own, so shell
+  syntax in one (a comment, an open quote) doesn't change how another is read. After `--`
+  the arguments go to the user's shell, and are read as that shell reads them. OpenSSH
+  likewise reads its options again after the host, so `ssh host -p 22 …` reaches the remote
+  command, and ssh's `-P` takes its value in either place.
+- **A wrapper behind `ssh` or `eval` is read after that shell's parse.** `ssh` and `eval` hand
+  their words to a shell, which removes quoting meant for it and splits on `;` before an inner
+  `su -c`, `flock -c` or `env -S` runs. The line they hand over is now classified as that
+  shell reads it too, and the more significant class wins, so a command quoted for the remote
+  shell is no longer read with its quotes intact.
+- **`xargs --max-lines` and `flock --wait` are read as the tools read them.** `--max-lines`
+  takes an optional argument, which binds only as `--max-lines=N`, so it no longer swallows
+  the command after it. `--wait` is flock's alias of `--timeout` and takes a value.
+- **A background job left holding the output pipes is logged** when the drain ends, as
+  `run_command.background_left` with its process group and `verb_class`. A job that
+  redirected its own stdio is left running as before, with no record.
+- README: starting the console script directly is equivalent to `run-hardened.sh` only from
+  `main()` on; the wrapper also covers interpreter start-up and imports.
+
+### Tests
+
+- The timeout and cap-breach reaping tests find the background job by pid. They looked for
+  leftover descendants of pytest, but a killed `bash`'s children are reparented away, so
+  replacing the group kill with a kill of `bash` alone passed (`b766b9542e461d0d`).
+- The test for a link planted at a missing name after the check now asserts the new file is
+  `0600`. Dropping the regular-file check on the copied mode gave a `0777` file and passed
+  (`db48bea47c448255`).
+
+### Security
+
+- **Core dumps are disabled in-process.** `main()` sets `RLIMIT_CORE` to 0, soft and hard,
+  before it parses arguments, so neither the server nor an unprivileged `run_command` child
+  can write a core or raise the limit. If the limit can't be set it logs
+  `server.core_limit_failed` and starts.
+  `run-hardened.sh` did this with `ulimit -c 0`; it is redundant from `main()` on, still
+  covers interpreter start-up and imports, and is kept for one release.
+- `filelock` 4.2.4 → 4.7.0 in the lock (dev dependency only, via `cachecontrol`), for four
+  advisories that had the scheduled dependency audit failing.
+
+### Changed
+
+- Dependency updates: fastmcp 3.4.12, nats-py 2.17.0, python-multipart 0.0.34,
+  opentelemetry 1.45.3 / 0.66b3, pytest 9.2.0, ruff 0.17.5; `actions/setup-python` 7.1.0,
+  `astral-sh/setup-uv` 10.4.2.
+
 ## [0.5.1] — 2026-11-15
 
 ### Fixed

@@ -231,6 +231,9 @@ def test_link_planted_at_a_missing_name_after_the_check_is_replaced_not_followed
     assert victim.read_text() == "original\n"
     assert not name.is_symlink()
     assert name.read_text() == "new\n"
+    # The late link's lstat (0o120777) must not be copied as the new file's mode:
+    # a name that did not exist when checked gets the private default.
+    assert name.stat().st_mode & 0o777 == 0o600
 
 
 def test_directories_are_opened_by_the_kernel_not_resolved_in_userspace(monkeypatch, link):

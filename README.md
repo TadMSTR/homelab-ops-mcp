@@ -143,10 +143,16 @@ pm2 start /path/to/homelab-ops-mcp/.venv/bin/homelab-ops-mcp --name homelab-ops-
 pm2 save
 ```
 
+The server disables core dumps itself from 0.5.2: the first thing `main()` does is set
+`RLIMIT_CORE` to 0, soft and hard, so neither the server nor an unprivileged `run_command`
+child can write one or raise the limit again (a child that gains root through `sudo` can).
+If the limit can't be set, it logs one warning and starts anyway.
+
 The repo's `ecosystem.config.js` is a worked example. It starts the server through
-`run-hardened.sh`, which sets `ulimit -c 0` (no core dumps on a crash, since PM2's fork
-mode has no ulimit option) and then execs the venv's Python. Adjust its paths to your
-checkout. Every setting has a safe default, so its `env` block declares only what that
+`run-hardened.sh`, which sets `ulimit -c 0` and then execs the venv's Python. Since 0.5.2
+starting the console script directly is equivalent once `main()` runs; the wrapper also
+covers interpreter start-up and module imports, which happen before it. Adjust
+its paths to your checkout. Every setting has a safe default, so its `env` block declares only what that
 deployment sets differently.
 
 ### Behind scoped-mcp
@@ -227,6 +233,16 @@ goes rather than just the `bash` that spawned it. The timeout path gets the same
 treatment, and the timeout bounds the command's exit, not only its output: a command that
 redirects its own stdio (`exec >>"$LOG" 2>&1`) is still killed at the deadline.
 
+What the deadline measures is `bash` itself. Once `bash` exits, the call returns its exit
+code within about a second, and a job it put in the background (`./server.sh &`,
+`daemon & echo started`) is left running, not killed, even though it still holds the
+output pipes. Those pipes are closed when the call returns, so a background job that keeps
+writing to its inherited stdout or stderr gets `SIGPIPE`: redirect its output
+(`nohup ./server.sh >server.log 2>&1 &`). Each call that leaves such a job logs
+`run_command.background_left` with its process group. Only a command whose `bash` is still
+running at the deadline, or that breaches the output cap (before or after `bash` exits), has
+its process group killed.
+
 Every `run_command` response has the same keys: `stdout`, `stderr`, `exit_code`,
 `truncated`, `execution_time` and `error`. `error` is `null` unless the tool itself failed
 (a refused `cwd`, or a command that could not be started); a non-zero exit code or a
@@ -304,7 +320,8 @@ Structured JSON logs go to stderr by default. Tune via environment variables:
 | `LOG_FILE` | _(unset)_ | Append logs to this path instead of stderr |
 
 `run_command.done`, `.timeout` and `.error` records carry `env_withheld_count`,
-`env_enforced` and `verb_class`. For the environment itself only the count is recorded —
+`env_enforced` and `verb_class`; `run_command.background_left` carries `pgid` and
+`verb_class`. For the environment itself only the count is recorded —
 never a variable name, never a value. The separate `run_command.env_referenced_withheld`
 record does carry names, but only ones the caller wrote into the command text.
 
