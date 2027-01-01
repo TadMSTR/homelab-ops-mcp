@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Security
+
+- **CodeQL** (`codeql.yml`, `python` and `actions`, `security-and-quality`) and **OSSF
+  Scorecard** (`scorecard.yml`, results published) run on push, PR and weekly, and
+  `.github/CODEOWNERS` names the owner (repo standard F2, F3, F4;
+  gh-repo-security-baseline-2026-12 part 5). Dependabot's github-actions entry groups
+  `codeql-action` for version and security updates, and its limit is re-counted to 6.
+
 ### Changed
 
 - **`ecosystem.config.js` runs an installed release.** PM2 starts
